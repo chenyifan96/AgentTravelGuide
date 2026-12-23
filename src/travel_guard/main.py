@@ -92,8 +92,11 @@ async def lifespan(app: FastAPI):
                         dispatch_tool(
                             "checker",
                             "核查：行程存在时做整份体检（营业时间/闭馆日/预约/天气），"
-                            "没有行程时回答事实问题（故宫周几开、明天天气、要不要预约）。",
-                            checker_h),
+                            "没有行程时回答事实问题（故宫周几开、明天天气、要不要预约）。"
+                            "用户问出发前要准备什么/哪些要预约时 action 填 prep，"
+                            "它会基于已存的体检数据直接出待办清单，不重跑核查。",
+                            checker_h,
+                            action_values="prep"),
                         dispatch_tool(
                             "transport",
                             "交通：行程存在时做体检（衔接过紧/过满/用餐缺失/折返），"

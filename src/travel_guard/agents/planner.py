@@ -41,7 +41,7 @@ from travel_guard.rules.zigzag import zigzag_risks
 
 log = logging.getLogger(__name__)
 
-MAX_FIX_PLANS = 2   # 除草稿外最多 2 个方案（用户要求）
+MAX_FIX_PLANS = 1   # 只保留一个最佳方案；草稿在最佳方案产出后删除（用户要求）
 
 _BRACKETS_RE = re.compile(r"【[^】]*】")
 _NOTE_CUT_RE = re.compile(r"[（，；。]")
@@ -64,6 +64,49 @@ def _clean_stop_name(name: str) -> tuple[str, str]:
     return name, note.strip(" 　-—·，；。")
 
 
+async def _restore_stop_locations(it: dict, parent_it: dict | None, amap_tools) -> None:
+    """修复/草稿模型的输出不稳定：地点可能漏掉坐标和编号。
+
+    代码兜底：① 从父版本（或候选清单）按地点名继承；② 仍缺的用 poi_detail 按编号补查。
+    """
+    import asyncio
+
+    idx = {}
+    for d in (parent_it or {}).get("days", []):
+        for s in d.get("stops", []):
+            n = (s.get("name") or "").strip()
+            if n:
+                idx[n] = s
+
+    stops = [s for d in it.get("days", []) for s in d.get("stops", [])]
+    sem = asyncio.Semaphore(3)
+
+    async def one(s: dict):
+        if s.get("location") and s.get("poi_id"):
+            return
+        n = (s.get("name") or "").strip()
+        src = idx.get(n)
+        if src is None:
+            for k, v in idx.items():
+                if n and (k.startswith(n) or n.startswith(k)):
+                    src = v
+                    break
+        if src:
+            s["poi_id"] = s.get("poi_id") or src.get("poi_id")
+            s["location"] = s.get("location") or src.get("location")
+            s["city"] = s.get("city") or src.get("city")
+        if not s.get("location") and s.get("poi_id"):
+            async with sem:
+                try:
+                    detail = json.loads(await amap_tools["poi_detail"](s["poi_id"]))
+                    s["location"] = s["location"] or detail.get("location")
+                    s["city"] = s["city"] or detail.get("city")
+                except Exception:  # 详情查询失败不阻断流程，地点保留"待确认"
+                    pass
+
+    await asyncio.gather(*[one(s) for s in stops])
+
+
 async def _sanitize_stop_names(it: dict, amap_tools) -> None:
     """就地清洗行程里的地点名：有编号的用高德标准名，无编号的截掉说明段。
 
@@ -82,7 +125,7 @@ async def _sanitize_stop_names(it: dict, amap_tools) -> None:
                 pn = (detail.get("name") or "").strip()
                 if pn:
                     clean = pn
-            except (json.JSONDecodeError, Exception):  # noqa: B014
+            except Exception:  # 详情查询失败不阻断流程，地点保留"待确认"
                 pass
         if clean is None:
             clean, extra = _clean_stop_name(original)
@@ -270,7 +313,7 @@ async def _leg_minutes(a: dict, b: dict, amap_tools) -> int | None:
         data = json.loads(raw)
         if isinstance(data, list) and data:
             return data[0].get("duration_min")
-    except (json.JSONDecodeError, Exception):  # noqa: B014
+    except Exception:  # 详情查询失败不阻断流程，地点保留"待确认"
         pass
     return None
 
@@ -310,14 +353,6 @@ async def make_planner_handler(amap_tools, model, checker_audit=None, transport_
         if action == "activate":
             return await _activate(task, state, repo)
         if action == "fix":
-            # 时间窗节流：10 分钟内同行程已有 ≥2 个规划版本 = 刚修复过，
-            # 入口还在循环派发时在这里斩断（确定性，DB 计数）
-            recent = [v for v in await repo.list_versions(version["trip_id"] if version else "")
-                      if v["source"] == "planner"]
-            if len(recent) >= MAX_FIX_PLANS:
-                return ("短时间已经连续产出了多个方案，先到行程栏看看效果吧——"
-                        "还有没解决的项目也如实标在那里。如果你确认要再修一轮，过几分钟或换"
-                        "个具体要求再说。"), {"active_version_id": version["id"] if version else None}
             if not version:
                 return "还没有行程可修复。", {}
             writer({"event": "agent_progress", "agent": "planner", "message": "生成修复方案"})
@@ -416,6 +451,9 @@ async def _draft(candidates: dict, task: str, state: dict, repo, draft_worker, a
     if cut:
         it.setdefault("notes", []).append(
             "以下候选因当天超排未能排入（建议删除或再加一天）：" + "；".join(cut[:6]))
+    # 坐标兜底：从候选清单按名称继承，仍缺的按编号查高德
+    cand_parent = {"days": [{"stops": (candidates.get("candidates") or []) + (candidates.get("meals") or [])}]}
+    await _restore_stop_locations(it, cand_parent, amap_tools)
 
     # 规则复核一轮；有违规就让模型带着违规项修一次
     violations = await _validate_itinerary(it, {}, amap_tools, repo, state.get("version_id") or "")
@@ -545,7 +583,13 @@ async def _fix(version: dict, task: str, repo, graph, writer, amap_tools) -> tup
                 d["weekday"] = rdates.weekday_str(dv)
         # 地点名清洗（修复模式的模型同样会把说明拼进名字）
         await _sanitize_stop_names(it, amap_tools)
-        label = f"规划{n_base + i}·{cand.get('label', '方案')}"[:30]
+        # 坐标兜底：从父版本同名地点继承，仍缺的按编号查高德
+        await _restore_stop_locations(it, version.get("itinerary"), amap_tools)
+        # 命名：替换草稿时叫"最佳方案"，否则按顺序叫"规划N"
+        if version.get("source") == "planner":
+            label = f"最佳方案·{cand.get('label', '方案')}"[:30]
+        else:
+            label = f"规划{n_base + i}·{cand.get('label', '方案')}"[:30]
         vid = await repo.save_version(version["trip_id"], it, label=label,
                                       source="planner", parent_version_id=version["id"])
         await repo.copy_weather_days(version["id"], vid)   # 天气随版本继承
@@ -565,7 +609,12 @@ async def _fix(version: dict, task: str, repo, graph, writer, amap_tools) -> tup
             lines.append(f"  思路：{cand['notes'][:80]}")
         writer({"event": "version", "version_id": vid, "label": label,
                 "solved": solved, "state": state_txt})
-    lines.append("行程栏可切换查看各方案（原版本也保留）；要调整或导出到高德随时说。")
+    # 行程栏只保留规划产出（用户要求：最后只剩一个规划模块）。
+    # 在全部方案推送完之后删父版本——多方案时不影响后续方案的天气/风险继承。
+    # 父版本是被替换的草稿（planner）或解析版（parser）都删；只有规划产出会留下。
+    if version.get("source") in ("planner", "parser"):
+        await repo.delete_version(version["id"])
+    lines.append("行程栏当前显示的就是最佳方案；要调整或导出到高德随时说。")
 
     return "\n".join(lines)[:1200], {"active_version_id": last_vid}
 
@@ -612,7 +661,7 @@ async def _audit_fix_version(repo, amap_tools, parent_version: dict, fix_version
                 if isinstance(data, list) and data:
                     leg["distance_m"] = data[0].get("distance_m")
                     leg["duration_min"] = data[0].get("duration_min")
-            except (json.JSONDecodeError, Exception):  # noqa: B014
+            except Exception:  # 详情查询失败不阻断流程，地点保留"待确认"
                 pass
             legs.append(leg)
         legs_all.extend(legs)
@@ -651,6 +700,38 @@ async def _audit_fix_version(repo, amap_tools, parent_version: dict, fix_version
             risks.append({**pr, "stop_ids": mapped})
         elif pr["kind"] == "weather":
             risks.append(pr)   # 日期级风险，直接继承
+
+    # 证据卡随地点继承：预约要求不因重排而变。不继承的话，修复版没有体检数据，
+    # "出发前待办"会被迫整份重跑核查（已踩坑：换过方案后问待办又核査了 114 秒）。
+    # 注意：这里的 evidence 是原始表（父 stop_id -> 卡），先换算成 poi_id/名称两张索引。
+    # 匹配顺序：poi_id 精确（稳定）→ 名称精确 → 名称前缀（模型爱加尾巴）。
+    # 匹配不上的新地点（如用户换的替代点）如实不继承——待办清单会把它们列为未核实。
+    parent_poi_card: dict = {}
+    parent_name_card: dict = {}
+    for d in parent_version["itinerary"].get("days", []):
+        for ps in d.get("stops", []):
+            card = evidence.get(ps.get("stop_id"))
+            if not card:
+                continue
+            if ps.get("poi_id"):
+                parent_poi_card[ps["poi_id"]] = card
+            if ps.get("name"):
+                parent_name_card[ps["name"].strip()] = card
+    new_cards: dict = {}
+    for s in fix_stops:
+        if not s.get("stop_id"):
+            continue
+        n = (s.get("name") or "").strip()
+        card = parent_poi_card.get(s.get("poi_id")) or parent_name_card.get(n)
+        if card is None and n:
+            for pn, pc in parent_name_card.items():
+                if pn.startswith(n) or n.startswith(pn):
+                    card = pc
+                    break
+        if card:
+            new_cards[s["stop_id"]] = card
+    if new_cards:
+        await repo.save_evidence(fix_version_id, new_cards)
 
     await repo.save_legs(fix_version_id, legs_all)
     await repo.save_risks(fix_version_id, "planner", risks)

@@ -38,8 +38,74 @@ log = logging.getLogger(__name__)
 
 # ================================================================ 单点问答（第一版已有）
 
+async def _prep_list(version: dict, repo) -> str:
+    """出发前待办清单：纯代码从已存的体检数据拼装（确定性环节，不重跑核查）。
+
+    数据来源：
+    - 证据卡的 booking_required / booking_channel / booking_advance_days（体检时联网核实过的预约要求）；
+    - 风险表里未解决的 booking_missing（体检发现、尚未确认办理的）。
+    排序：需要办理的在前，同组内按日期从近到远。
+    """
+    version_id = version["id"]
+    risks = await repo.list_risks(version_id)
+    evidence = await repo.list_evidence(version_id)
+
+    # 体检发现且尚未确认办理的预约（按 stop_id 索引）
+    pending: set[str] = set()
+    for r in risks:
+        rj = r.get("risk") or {}
+        if rj.get("kind") == "booking_missing" and not r.get("resolved"):
+            pending.update(rj.get("stop_ids") or [])
+
+    items: list[dict] = []
+    unverified: list[str] = []
+    for d in (version.get("itinerary") or {}).get("days", []):
+        for s in d.get("stops") or []:
+            card = evidence.get(s.get("stop_id")) or {}
+            # 景点类但没有体检数据（如换过的替代点）：如实列为未核实，不算"没问题"
+            if (s.get("kind") or "attraction") == "attraction" and not card:
+                unverified.append(s.get("name") or "")
+            if card.get("booking_required"):
+                items.append({
+                    "date": d.get("date") or "",
+                    "name": s.get("name") or "",
+                    "channel": card.get("booking_channel") or "官方渠道（体检未查到具体入口）",
+                    "advance": card.get("booking_advance_days"),
+                    "todo": s.get("stop_id") in pending,
+                })
+    # 需要办理的在前；同组内日期近的在前
+    items.sort(key=lambda x: (not x["todo"], x["date"]))
+
+    lines: list[str] = []
+    if items:
+        lines.append("**预约/购票待办**（已核实的渠道，办理完成后告诉我即可从清单销项）：")
+        for i, x in enumerate(items, 1):
+            when = f"（{x['date']} 用）" if x["date"] else ""
+            ahead = f"，建议提前 {x['advance']} 天" if x.get("advance") else ""
+            mark = "待办理" if x["todo"] else "已核实要求，请核对你是否已办"
+            lines.append(f"{i}. {x['name']}{when}：{mark}。渠道：{x['channel']}{ahead}。")
+    else:
+        lines.append("**预约/购票待办**：体检没有发现需要预约或购票的地点（不等于一定不用预约——"
+                     "体检未联网核实的地点不在此列，需要的话让我重新体检一次）。")
+    if unverified:
+        uniq = list(dict.fromkeys(u for u in unverified if u))
+        lines.append("**未核实的地点**（没有开放/预约数据，多半是新换进来的点）："
+                     + "、".join(uniq[:6])
+                     + "。需要的话让我重新体检，会只补查这些。")
+
+    # 天气类：可查窗口有限，出发前再复检
+    wx_days = [r["risk"].get("date") for r in risks if (r.get("risk") or {}).get("kind") == "weather"]
+    if wx_days:
+        lines.append(f"**天气复核**：出行日期中有 {len(wx_days)} 天的天气暂不可查"
+                     "（高德只提供未来 4 天预报）。建议出发前 3 天让我复检一次，只报变化。")
+    lines.append("**通用建议**：证件/充电器/常用药按习惯准备；行程栏当前版本就是最新方案，有改动随时说。")
+    return "\n".join(lines)
+
+
 async def make_checker_handler(amap_tools, model, cheap_model, web_search_tool):
-    """入口派发工具的 handler：有行程就跑体检小图，没有就单点问答。"""
+    """入口派发工具的 handler：
+    action=prep 时出出发前待办清单（数据已存库，不重跑核查）；
+    有行程就跑体检小图，没有就单点问答。"""
     from travel_guard import runtime
 
     qa_worker = build_worker(
@@ -57,10 +123,22 @@ async def make_checker_handler(amap_tools, model, cheap_model, web_search_tool):
     )
     audit = AuditRunner(amap_tools=amap_tools, cheap_model=cheap_model, web_search_tool=web_search_tool)
 
-    async def handle(task: str, state: dict, writer) -> tuple[str, dict]:
+    async def handle(task: str, state: dict, writer, action: str = "") -> tuple[str, dict]:
         version_id = state.get("active_version_id")
         version = await runtime.CTX.repo.get_version(version_id) if version_id else None
         stops_total = sum(len(d.get("stops") or []) for d in (version or {}).get("itinerary", {}).get("days", []))
+
+        # 出发前待办清单：数据已完备的确定性环节——库里已有体检数据就直接拼清单，
+        # 没有才补一次体检（之后仍走拼装，不靠模型重述）。
+        if action == "prep":
+            if not version or not stops_total:
+                return "还没有行程，出不了待办清单。先把行程发给我或让我规划一个。", {}
+            evidence = await runtime.CTX.repo.list_evidence(version["id"])
+            if not evidence:
+                writer({"event": "agent_progress", "agent": "checker",
+                        "message": "该行程还没有体检数据，先核查一次再出清单"})
+                await audit.run(version, writer)
+            return await _prep_list(version, runtime.CTX.repo), {}
 
         if version and stops_total:
             writer({"event": "agent_progress", "agent": "checker",

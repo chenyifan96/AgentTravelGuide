@@ -114,6 +114,23 @@ def check_case(case: dict, dispatch: list[str], final: str, risks: list[dict], o
             ok = False
             out.append(f"  ✗ 缺少风险项：{kind}（{stop or '任意地点'}）")
 
+    # 最终行程结构断言：某地点不得排在某星期（如修复后故宫不能还在周一）。
+    # 单版本制下解析版会被清理，其体检结论（如闭馆风险）随之删除——
+    # 修复是否真正消除了闭馆坑，看最终行程结构比看历史风险更可靠。
+    for exp in case.get("final_no_stop_on_weekday", []):
+        stop_kw = exp.get("stop", "")
+        bad_wd = exp.get("weekday", "")       # 如 "一" 表示周一
+        it = (case.get("_current_itinerary") or {})
+        offenders = [
+            f"{d.get('date')}（{d.get('weekday')}）{s.get('name')}"
+            for d in it.get("days", [])
+            for s in d.get("stops", [])
+            if stop_kw[:4] in (s.get("name") or "") and bad_wd in (d.get("weekday") or "")
+        ]
+        if offenders:
+            ok = False
+            out.append(f"  ✗ 最终行程仍有 {stop_kw} 排在周{bad_wd}：{offenders}")
+
     # 最终回复用词
     for word in case.get("must_say", []):
         if word not in final:
@@ -176,6 +193,8 @@ async def run_case(client: httpx.AsyncClient, case: dict, today) -> bool:
     trip_data = (await client.get(f"{BASE}/api/trips/{trip_id}")).json()
     # 自动修复会修掉当前版本的风险：风险项断言看全部版本的历史体检结论
     risks = trip_data.get("all_risks") or trip_data.get("risks", [])
+    # 最终行程结构断言用当前版本的行程
+    case["_current_itinerary"] = (trip_data.get("current") or {}).get("itinerary") or {}
     ok = check_case(case, dispatch, final, risks, out)
 
     print(f"  派发：{dispatch or '（无）'}；当前版本风险 {len(trip_data.get('risks', []))} 条；回复 {len(final)} 字")

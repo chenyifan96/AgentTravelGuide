@@ -284,6 +284,28 @@ class Repo:
                  json.dumps(r, ensure_ascii=False), now()))
         await self._db.commit()
 
+    async def update_version_label(self, version_id: str, label: str) -> None:
+        """版本改名（用户在行程栏页签上直接改）。"""
+        await self._db.execute(
+            "UPDATE trip_versions SET label = ? WHERE id = ?", (label, version_id))
+        await self._db.commit()
+
+    async def update_version_itinerary(self, version_id: str, itinerary: dict[str, Any]) -> None:
+        """整体替换版本的行程 JSON（平移日期等代码侧确定性修改用）。"""
+        await self._db.execute(
+            "UPDATE trip_versions SET itinerary_json = ? WHERE id = ?",
+            (json.dumps(itinerary, ensure_ascii=False), version_id))
+        await self._db.commit()
+
+    async def delete_risks_by_kinds(self, version_id: str, kinds: set[str]) -> None:
+        """按类型删风险（平移日期后闭馆/时段类结论要按新星期重算，旧的先清掉）。"""
+        marks = ", ".join("?" for _ in kinds)
+        await self._db.execute(
+            f"DELETE FROM risks WHERE version_id = ? AND "
+            f"json_extract(risk_json, '$.kind') IN ({marks})",
+            (version_id, *kinds))
+        await self._db.commit()
+
     async def list_risks(self, version_id: str) -> list[dict[str, Any]]:
         cur = await self._db.execute(
             "SELECT id, found_by, risk_json, resolved FROM risks WHERE version_id = ?"
@@ -336,6 +358,13 @@ class Repo:
             (trip_id,))
         row = await cur.fetchone()
         return row[0][:10] if row else None
+
+    async def delete_version(self, version_id: str) -> None:
+        """删除单个版本及其全部关联数据（风险/路段/天气/证据卡）。"""
+        for table in ("risks", "legs", "weather_days", "evidence_cards"):
+            await self._db.execute(f"DELETE FROM {table} WHERE version_id = ?", (version_id,))
+        await self._db.execute("DELETE FROM trip_versions WHERE id = ?", (version_id,))
+        await self._db.commit()
 
     async def save_weather_days(self, version_id: str, days: list[dict[str, Any]]) -> None:
         for w in days:

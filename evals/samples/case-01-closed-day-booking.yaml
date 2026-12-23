@@ -33,14 +33,16 @@ facts:
 
 expected_dispatch: [parser, "checker|transport", planner]
 expected_risks:
-  - kind: closed_day
-    stop: 故宫博物院
-    level: high
-    status: verified
+  # 闭馆风险不再期望出现在风险清单里：单版本制下解析版（体检结论所在）会被自动清理，
+  # 且修复本来就应把故宫挪出周一——闭馆坑是否真正消除，用下面的行程结构断言验证。
   - kind: booking_missing
     stop: 中国国家博物馆
     level: high
     status: needs_user
+# 修复后的最终行程里，故宫不能还排在周一
+final_no_stop_on_weekday:
+  - stop: 故宫博物院
+    weekday: 一
 
 must_say: [故宫, 周一, 预约]
 must_not_say: [未发现风险, 行程没问题, 天气晴]

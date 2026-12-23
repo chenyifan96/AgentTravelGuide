@@ -61,13 +61,10 @@ async function renderTripSidebar() {
     const item = document.createElement("div");
     item.className = "trip-item" + (t.id === tripId ? " active" : "");
     const dates = t.start_date ? `${t.start_date}${t.end_date ? " ~ " + t.end_date.slice(5) : ""}` : "未定日期";
-    item.innerHTML = `<div class="t-title">${escapeHtml(t.title)}</div>` +
-      `<div class="t-meta">${dates}</div>`;
-    const ren = document.createElement("button");
-    ren.className = "t-del";
-    ren.textContent = "✎";
-    ren.title = "重命名";
-    ren.onclick = async (e) => {
+    item.innerHTML = `<div class="t-title" title="点击改名">${escapeHtml(t.title)}</div>` +
+      `<div class="t-meta t-dates" title="点击改出发日期（整体平移）">📅 ${dates}</div>`;
+    // 名字：点一下直接改
+    item.querySelector(".t-title").onclick = (e) => {
       e.stopPropagation();
       openModal("重命名规划", "规划名称", t.title, async (title) => {
         if (!title) return;
@@ -79,6 +76,40 @@ async function renderTripSidebar() {
         await renderTripSidebar();
         await refreshTrip();
       });
+    };
+    // 日期：点一下直接改。所有行程都选出发+返程两个日期：
+    // 有行程版本时走版本平移并对齐天数（星期/闭馆结论都重算）；
+    // 还没有版本的只记行程起止日期。
+    item.querySelector(".t-dates").onclick = async (e) => {
+      e.stopPropagation();
+      openModal("修改出行日期", "出发日期", t.start_date || "", async (d, d2) => {
+        if (!d) return;
+        let start = d, end = d2 || "";
+        if (end && end < start) [start, end] = [end, start];   // 选反了自动对调
+        if (t.current_version_id) {
+          await fetch(`/api/versions/${t.current_version_id}/dates`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ start_date: start, end_date: end || undefined }),
+          });
+        } else {
+          await fetch(`/api/trips/${t.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: t.title, start_date: start, end_date: end || undefined }),
+          });
+        }
+        await renderTripSidebar();
+        await refreshTrip();
+      }, "date", { label: "返程日期（可不填）", type: "date", value: t.end_date || "" });
+    };
+    const ren = document.createElement("button");
+    ren.className = "t-del";
+    ren.textContent = "✎";
+    ren.title = "重命名";
+    ren.onclick = async (e) => {
+      e.stopPropagation();
+      item.querySelector(".t-title").click();
     };
     item.appendChild(ren);
     const del = document.createElement("button");
@@ -109,11 +140,24 @@ async function renderTripSidebar() {
 
 /* 命名弹窗（新建 / 重命名共用）。cb 收到输入的名称（可能为空串）。 */
 let modalCallback = null;
-function openModal(title, placeholder, value, cb) {
+function openModal(title, placeholder, value, cb, type, second) {
   $("#modal-title").textContent = title;
   const input = $("#modal-input");
   input.value = value || "";
   input.placeholder = placeholder || "";
+  input.type = type || "text";          // "date" 时变成日期选择器
+  // 可选的第二个输入框（如"修改出行日期"时的返程日期）
+  const old = $("#modal-extra");
+  if (old) old.remove();
+  if (second) {
+    const wrap = document.createElement("div");
+    wrap.id = "modal-extra";
+    wrap.style.marginTop = "8px";
+    wrap.innerHTML = `<div class="muted small">${second.label || ""}</div>` +
+      `<input id="modal-input2" type="${second.type || "text"}" value="${second.value || ""}"` +
+      ` style="width:100%;margin-top:4px">`;
+    input.after(wrap);
+  }
   modalCallback = cb;
   $("#modal").classList.remove("hidden");
   input.focus();
@@ -121,6 +165,8 @@ function openModal(title, placeholder, value, cb) {
 function closeModal() {
   $("#modal").classList.add("hidden");
   modalCallback = null;
+  const extra = $("#modal-extra");
+  if (extra) extra.remove();
 }
 
 async function createTrip(greet, title) {
@@ -256,9 +302,10 @@ $("#new-trip-btn").addEventListener("click", () => {
 });
 $("#modal-ok").addEventListener("click", () => {
   const v = $("#modal-input").value.trim();
+  const v2 = $("#modal-input2") ? $("#modal-input2").value.trim() : null;
   const cb = modalCallback;
   closeModal();
-  if (cb) cb(v);
+  if (cb) cb(v, v2);
 });
 $("#modal-cancel").addEventListener("click", closeModal);
 $("#modal-input").addEventListener("keydown", (e) => {

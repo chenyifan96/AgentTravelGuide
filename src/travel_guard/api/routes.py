@@ -16,11 +16,23 @@ from pydantic import BaseModel, Field
 
 from travel_guard import runtime
 from travel_guard.agents.entry import UserContext, build_context_message
+from travel_guard.rules import dates as rdates
+from travel_guard.rules import schedule as rsched
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 
 _THUMB_SIDE = 512
+
+# 依赖星期（日历）的结论类型：平移日期后必须按新星期重算，
+# 预约/天气/节奏/折返类结论不随日期变化，只平移 date 字段。
+SCHEDULE_KINDS = {"closed_day", "last_entry", "outside_hours"}
+
+
+def _version_dates(it: dict) -> tuple[str | None, str | None]:
+    """行程的起止日期（ISO），给版本页签展示用。"""
+    ds = sorted(x for x in (rdates.parse_iso(d.get("date")) for d in it.get("days") or []) if x)
+    return (ds[0].isoformat(), ds[-1].isoformat()) if ds else (None, None)
 
 
 # ---------------------------------------------------------------- 配置
@@ -87,15 +99,35 @@ async def create_trip(body: TripIn):
 
 class TripRename(BaseModel):
     title: str
+    start_date: str | None = None      # 可选：没有行程版本时直接改出发日期
+    end_date: str | None = None        # 可选：同上，改返程日期
 
 
 @router.patch("/trips/{trip_id}")
 async def rename_trip(trip_id: str, body: TripRename):
+    """改名；也可直接改起止日期（行程还没有版本时用，有版本应走版本平移接口）。"""
     repo = runtime.CTX.repo
-    if not await repo.get_trip(trip_id):
+    trip = await repo.get_trip(trip_id)
+    if not trip:
         raise HTTPException(404, "行程不存在")
-    await repo.update_trip(trip_id, title=body.title.strip()[:40] or "我的行程")
-    return {"renamed": trip_id, "title": body.title.strip()[:40]}
+    fields: dict = {"title": body.title.strip()[:40] or "我的行程"}
+    if body.start_date:
+        d0 = rdates.parse_iso(body.start_date)
+        if not d0:
+            raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+        fields["start_date"] = d0.isoformat()
+        # 旧返程日期存在则按平移差值跟着动，保持天数不变
+        old0 = rdates.parse_iso(trip.get("start_date") or "")
+        old1 = rdates.parse_iso(trip.get("end_date") or "")
+        if old0 and old1:
+            fields["end_date"] = (old1 + (d0 - old0)).isoformat()
+    if body.end_date:
+        d1 = rdates.parse_iso(body.end_date)
+        if not d1:
+            raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+        fields["end_date"] = d1.isoformat()
+    await repo.update_trip(trip_id, **fields)
+    return {"renamed": trip_id, **fields}
 
 
 @router.delete("/trips/{trip_id}")
@@ -117,6 +149,10 @@ async def get_trip(trip_id: str):
     if not trip:
         raise HTTPException(404, "行程不存在")
     versions = await repo.list_versions(trip_id)
+    # 版本页签要显示"名字 + 日期"两部分，这里把每版的起止日期算好
+    for v in versions:
+        ver = await repo.get_version(v["id"])
+        v["date_start"], v["date_end"] = _version_dates((ver or {}).get("itinerary") or {})
     current = None
     if trip.get("current_version_id"):
         version = await repo.get_version(trip["current_version_id"])
@@ -152,6 +188,147 @@ async def activate_version(trip_id: str, version_id: str):
         raise HTTPException(404, "版本不存在")
     await repo.update_trip(trip_id, current_version_id=version_id)
     return {"activated": version_id, "label": version["label"]}
+
+
+# ---------------------------------------------------------------- 版本改名 / 平移日期
+
+class VersionLabelIn(BaseModel):
+    label: str = ""
+
+
+class VersionDatesIn(BaseModel):
+    start_date: str          # 新的出发日期，YYYY-MM-DD
+    end_date: str | None = None   # 可选：新的返程日期（与出发日一起决定天数）
+
+
+@router.patch("/versions/{version_id}/label")
+async def rename_version(version_id: str, body: VersionLabelIn):
+    """版本改名：页签上双击名字修改。"""
+    repo = runtime.CTX.repo
+    version = await repo.get_version(version_id)
+    if not version:
+        raise HTTPException(404, "版本不存在")
+    label = body.label.strip()[:40] or version["label"]
+    await repo.update_version_label(version_id, label)
+    return {"version_id": version_id, "label": label}
+
+
+async def _shift_version_dates(repo, version: dict, new_start_iso: str,
+                               new_end_iso: str | None = None) -> dict:
+    """平移版本日期：出发日改为 new_start（代码确定性修改，不联网）。
+
+    - 每天的日期与星期由代码重算；
+    - 给了返程日期时天数跟着对齐：变长补空白天（标注待安排），变短把移出地点记进
+      行程备注（不悄悄丢数据）；
+    - 风险的 date 字段同步平移（预约要求、节奏结论不随日期变化）；只挂在被移出
+      地点/已不在行程内的日期上的结论一并清掉；
+    - 闭馆/时段类结论依赖星期：清掉旧结论，用证据卡里的营业时间按新日期重算，
+      重算结果以 found_by=rule 存库（未核实的地点没有营业时间，如实不产结论）；
+    - 行程的起止日期跟着更新（复检窗口按它扫描）。
+    """
+    vid = version["id"]
+    it = version["itinerary"]
+    days = it.get("days") or []
+    old_first = next(
+        (d for d in (rdates.parse_iso(x.get("date")) for x in days) if d), None)
+    new_first = rdates.parse_iso(new_start_iso)
+    new_end_d = rdates.parse_iso(new_end_iso) if new_end_iso else None
+    if not old_first or not new_first:
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD（如 2027-01-01）")
+    if new_end_d and new_end_d < new_first:
+        new_first, new_end_d = new_end_d, new_first   # 选反了自动对调
+    delta = dt.timedelta(days=(new_first - old_first).days)
+
+    for d in days:
+        dv = rdates.parse_iso(d.get("date"))
+        if dv:
+            dv += delta
+            d["date"] = dv.isoformat()
+            d["weekday"] = rdates.weekday_str(dv)
+
+    # 返程日期决定天数：与现有天数对齐
+    dropped_ids: set = set()
+    if new_end_d:
+        target = (new_end_d - new_first).days + 1
+        cur = len(days)
+        if target > cur:
+            for i in range(cur, target):
+                dv = new_first + dt.timedelta(days=i)
+                days.append({"date": dv.isoformat(), "weekday": rdates.weekday_str(dv),
+                             "stops": []})
+            it.setdefault("notes", []).append(
+                f"出行日期改为 {new_first.isoformat()} ~ {new_end_d.isoformat()}，"
+                "多出的日期待安排")
+        elif target < cur:
+            dropped_days = days[target:]
+            del days[target:]
+            dropped_ids = {s.get("stop_id") for d in dropped_days
+                           for s in d.get("stops") or []}
+            names = [s.get("name", "") for d in dropped_days
+                     for s in d.get("stops") or [] if s.get("name")]
+            if names:
+                it.setdefault("notes", []).append(
+                    "缩短日期移出的地点（可让我重新安排进剩余日期）："
+                    + "、".join(dict.fromkeys(names)))
+    await repo.update_version_itinerary(vid, it)
+
+    # 非日历类风险只平移日期；日历类（闭馆/时段）丢弃待重算；
+    # 只挂在被移出地点上的、或日期已不在行程内的结论一并清掉
+    kept_dates = {d.get("date") for d in days}
+    kept_stop_ids = {s.get("stop_id") for d in days for s in d.get("stops") or []}
+    kept: dict[str, list] = {}
+    for r in await repo.list_risks(vid):
+        rj = dict(r["risk"])
+        if rj.get("date"):
+            d = rdates.parse_iso(rj["date"])
+            if d:
+                rj["date"] = (d + delta).isoformat()
+        if rj.get("kind") in SCHEDULE_KINDS:
+            continue
+        if rj.get("date") and rj["date"] not in kept_dates:
+            continue
+        sids = set(rj.get("stop_ids") or [])
+        if dropped_ids and sids and not (sids & kept_stop_ids):
+            continue
+        kept.setdefault(r["found_by"], []).append(rj)
+    for fb, group in kept.items():
+        await repo.save_risks(vid, fb, group)
+
+    # 按新日期重算闭馆/时段类（数据来自本版本已存的证据卡，不联网）
+    evidence = await repo.list_evidence(vid)
+    fresh: list[dict] = []
+    for d in days:
+        day_date = rdates.parse_iso(d.get("date"))
+        if not day_date:
+            continue
+        for s in d.get("stops") or []:
+            hours = (evidence.get(s.get("stop_id")) or {}).get("hours")
+            fresh.extend(rsched.schedule_risks(
+                {"stop_id": s.get("stop_id"), "name": s.get("name", ""), "start": s.get("start")},
+                day_date, hours))
+    await repo.delete_risks_by_kinds(vid, SCHEDULE_KINDS)
+    if fresh:
+        await repo.save_risks(vid, "rule", fresh)
+
+    # 行程起止日期跟随（复检窗口、上下文里的日期都以它为准）
+    new_dates = sorted(
+        x for x in (rdates.parse_iso(d.get("date")) for d in days) if x)
+    if new_dates:
+        await repo.update_trip(version["trip_id"],
+                               start_date=new_dates[0].isoformat(),
+                               end_date=new_dates[-1].isoformat())
+    return {"version_id": vid,
+            "date_start": new_dates[0].isoformat(), "date_end": new_dates[-1].isoformat()}
+
+
+@router.patch("/versions/{version_id}/dates")
+async def shift_version_dates(version_id: str, body: VersionDatesIn):
+    """平移版本日期：侧栏上改出发/返程日期，全部天数整体顺延/提前并对齐天数。"""
+    repo = runtime.CTX.repo
+    version = await repo.get_version(version_id)
+    if not version:
+        raise HTTPException(404, "版本不存在")
+    return await _shift_version_dates(repo, version, body.start_date, body.end_date)
 
 
 @router.get("/trips/{trip_id}/versions/{version_id}")
