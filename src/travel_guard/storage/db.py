@@ -324,6 +324,19 @@ class Repo:
         return [json.loads(r["leg_json"]) for r in await cur.fetchall()]
 
     # ------------------------------------------------------------ 天气（按版本存，供日期旁展示）
+    async def save_recheck(self, trip_id: str, kind: str, result: str) -> None:
+        await self._db.execute(
+            "INSERT INTO rechecks (id, trip_id, kind, result, created_at) VALUES (?, ?, ?, ?, ?)",
+            (short_id("rc"), trip_id, kind, result, now()))
+        await self._db.commit()
+
+    async def last_recheck_date(self, trip_id: str) -> str | None:
+        cur = await self._db.execute(
+            "SELECT created_at FROM rechecks WHERE trip_id = ? ORDER BY created_at DESC LIMIT 1",
+            (trip_id,))
+        row = await cur.fetchone()
+        return row[0][:10] if row else None
+
     async def save_weather_days(self, version_id: str, days: list[dict[str, Any]]) -> None:
         for w in days:
             await self._db.execute(

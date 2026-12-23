@@ -27,6 +27,7 @@ from travel_guard.amap.client import AmapMcp
 from travel_guard.amap.tools import build_tools
 from travel_guard.api.routes import router
 from travel_guard.config import Settings
+from travel_guard.scheduler.recheck import recheck_due_trips
 from travel_guard.storage.db import Repo
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -74,6 +75,11 @@ async def lifespan(app: FastAPI):
                     transport_audit=transport_h.audit_transport)
                 explorer_h = await make_explorer_handler(amap_tools, worker_model, web_search_tool)
 
+                # 体检钩子缺失会导致草稿后静默跳过体检（曾因 transport 重写丢钩子出过事故），
+                # 所以这里缺失就直接报错，不让服务带病启动。
+                if not hasattr(checker_h, "audit_run") or not hasattr(transport_h, "audit_transport"):
+                    raise RuntimeError("体检钩子缺失：checker/transport handler 未挂载 audit 入口")
+
                 # 入口的工具列表里只有派发工具（设计硬规则 2），共 5 个，对应五个功能 Agent。
                 entry = build_entry_agent(
                     main_model,
@@ -110,9 +116,21 @@ async def lifespan(app: FastAPI):
                 )
                 runtime.CTX.agents = {"entry": entry}
                 runtime.CTX.agents["profile_model"] = make_model(cfg, cfg.llm_worker_model)
+                # 行前复检的审计入口（调度器和手动复检共用；与草稿后自动体检同一实现）
+                runtime.CTX.agents["checker_audit"] = checker_h.audit_run
+                runtime.CTX.agents["transport_audit"] = transport_h.audit_transport
+
+                # 行前复检定时器：每天 08:00 扫描进入复检窗口的行程。
+                # serverless 部署时改用平台定时触发器调 GET /api/recheck/due（第 18 节）。
+                from apscheduler.schedulers.asyncio import AsyncIOScheduler
+                sched = AsyncIOScheduler()
+                sched.add_job(recheck_due_trips, "cron", hour=8, minute=0, id="pretrip_recheck")
+                sched.start()
+                app.state.scheduler = sched
 
                 log.info("装配完成：入口 Agent（5 个派发工具）+ 业务库 %s", cfg.db_path)
                 yield
+                sched.shutdown(wait=False)
 
 
 app = FastAPI(title="旅行避坑助手", lifespan=lifespan)

@@ -358,6 +358,22 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str]):
             task.cancel()
 
 
+# ---------------------------------------------------------------- 行前复检
+@router.post("/trips/{trip_id}/recheck")
+async def force_recheck(trip_id: str):
+    """手动触发复检（忽略日期窗口）。平台定时器也可调 GET /api/recheck/due。"""
+    from travel_guard.scheduler.recheck import run_recheck_for_trip
+    result = await run_recheck_for_trip(trip_id, force=True)
+    return result
+
+
+@router.get("/recheck/due")
+async def recheck_due():
+    """平台定时触发器入口：扫描所有进入复检窗口的行程并逐个复检。"""
+    from travel_guard.scheduler.recheck import recheck_due_trips
+    return await recheck_due_trips()
+
+
 # ---------------------------------------------------------------- 二维码
 @router.get("/qr")
 async def qr(text: str):

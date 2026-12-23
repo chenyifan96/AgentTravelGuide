@@ -124,7 +124,23 @@ def build_plan_graph(model, amap_tools):
 
     async def _call(worker, messages: list) -> dict | None:
         result = await worker.ainvoke({"messages": messages}, config={"recursion_limit": recursion_for(BUDGETS["planner"])})
-        msg = result["messages"][-1]
+        parsed = await _parse_json_result(result)
+        if parsed is None:
+            # 解析失败重试一次：长上下文下模型偶发输出推理文字而非 JSON
+            log.warning("规划模型输出无法解析，追加格式提醒重试一次")
+            retry = messages + [{"role": "user", "content":
+                "（你上一次的输出不是合法的 JSON 代码块。重新输出：只输出一个 ```json 代码块，"
+                "内部为中文，不要任何推理文字或前后说明。）"}]
+            result = await worker.ainvoke({"messages": retry}, config={"recursion_limit": recursion_for(BUDGETS["planner"])})
+            parsed = await _parse_json_result(result)
+            if parsed is None:
+                rmsg = result["messages"][-1] if isinstance(result, dict) else result
+                log.warning("规划模型重试后输出仍无法解析（前 200 字）：%r",
+                            str(rmsg.content)[:200])
+        return parsed
+
+    async def _parse_json_result(result):
+        msg = result["messages"][-1] if isinstance(result, dict) else result
         text = msg.text if isinstance(getattr(msg, "text", None), str) else str(msg.content)
         if "```json" in text:
             text = text.split("```json", 1)[1].split("```", 1)[0]
@@ -294,6 +310,14 @@ async def make_planner_handler(amap_tools, model, checker_audit=None, transport_
         if action == "activate":
             return await _activate(task, state, repo)
         if action == "fix":
+            # 时间窗节流：10 分钟内同行程已有 ≥2 个规划版本 = 刚修复过，
+            # 入口还在循环派发时在这里斩断（确定性，DB 计数）
+            recent = [v for v in await repo.list_versions(version["trip_id"] if version else "")
+                      if v["source"] == "planner"]
+            if len(recent) >= MAX_FIX_PLANS:
+                return ("短时间已经连续产出了多个方案，先到行程栏看看效果吧——"
+                        "还有没解决的项目也如实标在那里。如果你确认要再修一轮，过几分钟或换"
+                        "个具体要求再说。"), {"active_version_id": version["id"] if version else None}
             if not version:
                 return "还没有行程可修复。", {}
             writer({"event": "agent_progress", "agent": "planner", "message": "生成修复方案"})
@@ -532,10 +556,11 @@ async def _fix(version: dict, task: str, repo, graph, writer, amap_tools) -> tup
         last_vid = vid
         remaining = len(cand.get("violations") or [])
         solved = "、".join(cand.get("solved") or []) or "见 notes"
-        state_txt = "已通过规则复核" if not remaining else f"还有 {remaining} 项未通过复核"
+        state_txt = "已通过规则复核" if not remaining else f"还有 {remaining} 项未自动消除（已如实标注在行程栏）"
         lines.append(
             f"- {vid}（{label}）：解决了 {solved}"
-            + (f"；还有 {remaining} 项没解决（如实说明，未通过复核）" if remaining else "，已通过规则复核"))
+            + (f"；仍有 {remaining} 项模型无法自动消除的项目，已在行程栏如实标注（是否可修由用户判断）"
+               if remaining else "，已通过规则复核"))
         if cand.get("notes"):
             lines.append(f"  思路：{cand['notes'][:80]}")
         writer({"event": "version", "version_id": vid, "label": label,
@@ -614,8 +639,13 @@ async def _audit_fix_version(repo, amap_tools, parent_version: dict, fix_version
             return best[0]
         return None
 
+    seen_keys: set = set()
     for r in await repo.list_risks(parent_version["id"]):
         pr = dict(r["risk"])
+        dup_key = (pr["kind"], pr.get("date"))
+        if dup_key in seen_keys:
+            continue   # 继承链去重：同类型同日期的风险只保留一条
+        seen_keys.add(dup_key)
         if pr["kind"] == "booking_missing":
             mapped = [_match(parent_stops.get(sid, "")) or sid for sid in pr.get("stop_ids", [])]
             risks.append({**pr, "stop_ids": mapped})
