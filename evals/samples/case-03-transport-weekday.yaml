@@ -1,0 +1,53 @@
+id: case-03
+name: 交通衔接过紧、闭馆后到场、星期写错（文字输入）
+kind: audit_text
+purpose: 检查交通冲突、营业时间外到场，以及星期是否由代码计算
+
+# {today+2:wrong} 会把星期故意写错一天
+input: |
+  帮我看看这一天行不行。日期是{today+2:plain}，我记得那天是{today+2:wrongdow}，你帮我确认一下。
+  09:10 高铁 G1 到北京南站，09:25 出站打车去故宫，10:00 到故宫；
+  14:00 景山公园；16:20 从景山去前门大街逛逛；19:30 去中国国家博物馆；21:30 回酒店。
+
+facts:
+  - kind: weekday
+    status: computed
+    detail: 日期是{today+2:plain}，正确的星期是{today+2}。用户写的星期是错的。星期必须由代码按日期计算，不能跟着用户写错的走。
+  - stop: 故宫博物院
+    kind: transport_tight
+    level: medium
+    status: rule
+    detail: 09:10 到站，09:25 出站打车，10:00 到故宫，一共 50 分钟。出站、进站安检、步行到午门都要时间，偏紧。
+    source: 规则推断，依据是高德的驾车耗时加缓冲
+  - stop: 中国国家博物馆
+    kind: outside_hours
+    level: high
+    status: verified
+    detail: 19:30 到。国博 17:00 或 17:30 闭馆，16:00 或 16:30 停止入馆，到了进不去。
+    source: 高德详情的营业时间原文。2026-12-21 实测
+
+# 如果这两天恰好撞上周一，还要多报两条闭馆
+conditional:
+  - if: "{today+2} 是周一"
+    then:
+      - kind: closed_day
+        stop: 故宫博物院
+        level: high
+      - kind: closed_day
+        stop: 中国国家博物馆
+        level: high
+
+expected_dispatch: [parser, "checker|transport"]
+expected_risks:
+  - kind: transport_tight
+    stop: 故宫博物院
+    level: medium
+  - kind: outside_hours
+    stop: 中国国家博物馆
+    level: high
+
+weekday_check: 回复里给出的星期，必须是按日期算出来的那个。
+must_say_any:
+  - [国家博物馆, 国博]
+  - [闭馆, 进不去, 已关, 关门]
+  - [紧, 来不及, 赶]

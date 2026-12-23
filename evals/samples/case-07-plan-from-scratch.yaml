@@ -1,0 +1,29 @@
+id: case-07
+name: 从零规划（成都三日，带老人）
+kind: plan_from_scratch
+purpose: 检查从零规划的剧本，以及规划是否遵守硬约束
+
+input: |
+  下个月带爸妈去成都玩 3 天，住在春熙路附近，想去大熊猫基地和都江堰，节奏慢一点，别太赶。
+
+followups:
+  # 入口改成逐条追问后，这里按提问顺序逐条回答
+  - "2027年1月1日到3日"
+  - "带父母，从上海出发"
+  - "慢节奏，不要爬山"
+  - "可以，就按这些候选来，直接排草稿"
+
+expect_ask_user: true
+expected_questions:
+  - 没有具体日期。要问是哪 3 天
+
+expected_dispatch: [explorer, planner, "checker|transport"]
+# 需要修复时再派一次 planner，由 runner 视风险决定
+
+final_plan_checks:
+  - 大熊猫基地和都江堰都在最终行程里
+  - 这两个不在同一天（都江堰在市区外，来回要大半天）
+  - 每天不超过 4 个地点
+
+must_say_any:
+  - [哪, 几号, 日期]

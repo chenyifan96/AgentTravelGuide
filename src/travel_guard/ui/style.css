@@ -1,0 +1,123 @@
+:root {
+  --bg: #f5f6f8; --panel: #fff; --line: #e3e5e9;
+  --text: #1c1e21; --muted: #8a8f99; --accent: #1a73e8;
+  --high: #d93025; --mid: #e8a200; --low: #188038;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+
+header { display: flex; align-items: baseline; gap: 12px; padding: 10px 18px;
+  background: var(--panel); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 18px; margin: 0; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.hidden { display: none !important; }
+
+main { flex: 1; display: grid; grid-template-columns: 210px 360px 1fr 340px; gap: 10px; padding: 10px; min-height: 0; }
+
+/* 历史规划 */
+#trips-pane { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+#new-trip-btn { border: none; background: var(--accent); color: #fff; border-radius: 8px;
+  padding: 8px; cursor: pointer; font-size: 13px; }
+.trip-item { position: relative; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  cursor: pointer; font-size: 13px; }
+.trip-item.active { border-color: var(--accent); background: #eef4ff; }
+.trip-item .t-title { font-weight: 600; margin-bottom: 2px; padding-right: 18px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trip-item .t-meta { color: var(--muted); font-size: 11px; }
+.trip-item .t-del { position: absolute; top: 6px; right: 6px; border: none; background: none;
+  color: var(--muted); cursor: pointer; font-size: 13px; display: none; }
+.trip-item:hover .t-del { display: block; }
+.trip-item .t-del:hover { color: var(--high); }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-height: 0; display: flex; flex-direction: column; }
+section h2 { font-size: 14px; margin: 0 0 8px; color: var(--muted); }
+
+/* 聊天 */
+#chat-pane { overflow: hidden; }
+#messages { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+.bubble { max-width: 86%; padding: 8px 12px; border-radius: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; font-size: 14px; }
+.bubble.user { align-self: flex-end; background: #d7e7ff; }
+.bubble.bot { align-self: flex-start; background: #f1f3f5; }
+.choice-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.choice-chip { font-size: 13px; padding: 4px 14px; border-radius: 14px; border: 1px solid var(--accent);
+  color: var(--accent); background: #fff; cursor: pointer; }
+.choice-chip:hover { background: var(--accent); color: #fff; }
+.choice-chip.answered { opacity: .4; pointer-events: none; }
+#agent-status { padding: 4px 8px; font-size: 12px; }
+#composer { border-top: 1px solid var(--line); padding-top: 8px; }
+#previews { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+#previews img { height: 54px; border-radius: 6px; border: 1px solid var(--line); }
+.row { display: flex; gap: 8px; align-items: flex-end; }
+#upload-btn { cursor: pointer; font-size: 20px; padding: 6px; }
+#input { flex: 1; resize: none; border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: inherit; }
+#send-btn { border: none; background: var(--accent); color: #fff; border-radius: 8px; padding: 8px 16px; cursor: pointer; }
+#send-btn:disabled { opacity: .5; cursor: default; }
+
+/* 时间线 */
+#timeline-pane { overflow-y: auto; }
+#versions { margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.chip { font-size: 12px; padding: 4px 12px; margin: 2px 6px 2px 0; border-radius: 14px;
+  border: 1px solid var(--line); background: #fff; cursor: pointer; }
+.chip.current { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.day-block { margin-bottom: 14px; }
+.day-title { font-weight: 600; font-size: 13px; margin-bottom: 6px; color: var(--accent); }
+.day-weather { font-weight: 400; color: var(--muted); font-size: 12px; }
+.day-risk { display: inline-flex; gap: 4px; margin-left: 6px; vertical-align: 1px; }
+.day-risk-note { font-size: 12px; padding: 4px 8px; border-radius: 6px; margin-bottom: 6px; }
+.day-risk-note.low { background: #eef3f8; color: #33526e; }
+.day-risk-note.medium { background: #fff6e0; color: #7a5c00; }
+.day-risk-note.high { background: #fdeceb; color: #8c1d18; }
+.stop-card { display: flex; gap: 8px; align-items: baseline; padding: 6px 8px; border: 1px solid var(--line);
+  border-radius: 8px; margin-bottom: 6px; font-size: 13px; flex-wrap: wrap; }
+.stop-time { color: var(--muted); min-width: 44px; }
+.stop-name { font-weight: 500; }
+.stop-kind { font-size: 11px; color: var(--muted); }
+.stop-risks { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.risk-badge { font-size: 11px; padding: 0 6px; border-radius: 8px; border: 1px solid;
+  white-space: nowrap; cursor: help; }
+
+/* 地图与风险：地图固定在面板顶部，风险列表单独滚动 */
+#map-pane { display: flex; flex-direction: column; min-height: 0; }
+#map { height: 360px; flex-shrink: 0; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); margin-bottom: 8px; }
+#map svg { width: 100%; height: 100%; }
+.risk-group-title { font-weight: 600; font-size: 12px; color: var(--muted); margin: 10px 0 6px; }
+#risks .risk { padding: 8px; border-radius: 8px; margin-bottom: 6px; font-size: 13px; }
+.risk.high { background: #fdeceb; border-left: 3px solid var(--high); }
+.risk.medium { background: #fff6e0; border-left: 3px solid var(--mid); }
+.risk.low { background: #e9f6ee; border-left: 3px solid var(--low); }
+.risk-title { font-weight: 600; margin-bottom: 2px; }
+.badge { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px;
+  background: rgba(0,0,0,.08); margin-right: 6px; vertical-align: 1px; }
+.risk-detail { color: #444; }
+.risk-suggestion { color: var(--accent); margin-top: 2px; }
+.risk-source { margin-top: 4px; }
+.ghost { margin-left: auto; font-size: 13px; padding: 4px 12px; border-radius: 8px;
+  border: 1px solid var(--line); background: #fff; cursor: pointer; }
+.ghost:disabled { opacity: .5; }
+img.qr { width: 140px; height: 140px; align-self: flex-start; border-radius: 8px;
+  border: 1px solid var(--line); background: #fff; padding: 6px; }
+
+/* 命名弹窗 */
+.modal { position: fixed; inset: 0; z-index: 100; background: rgba(0,0,0,.35);
+  display: flex; align-items: center; justify-content: center; }
+.modal-box { background: #fff; border-radius: 12px; padding: 20px; width: 340px; }
+.modal-box h3 { margin: 0 0 12px; font-size: 15px; }
+.modal-box input { width: 100%; box-sizing: border-box; border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px; font: inherit; margin-bottom: 14px; }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.modal-actions button { border: 1px solid var(--line); background: #fff; border-radius: 8px;
+  padding: 6px 16px; cursor: pointer; font: inherit; }
+.modal-actions #modal-ok { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+/* 地图与日期联动 */
+.day-title.on-map { text-decoration: underline dotted; cursor: pointer; }
+.day-title { cursor: pointer; }
+.map-day-info { position: absolute; left: 8px; bottom: 8px; z-index: 5; background: rgba(255,255,255,.9);
+  padding: 2px 8px; border-radius: 6px; font-size: 12px; color: var(--text); pointer-events: none; }
+#map { position: relative; }
+
+/* 右栏布局：地图固定在顶部，风险列表独立滚动（地图不再被滚走） */
+#map-pane h2, #map-fallback { flex-shrink: 0; }
+#risks { flex: 1; min-height: 140px; overflow-y: auto; }

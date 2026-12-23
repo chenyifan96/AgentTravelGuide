@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>旅行避坑助手</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>🧭 旅行避坑助手</h1>
+  <span id="map-status" class="muted"></span>
+  <button id="export-btn" class="ghost hidden">📤 导出到高德</button>
+</header>
+
+<main>
+  <!-- 最左：历史规划 -->
+  <nav id="trips-pane">
+    <button id="new-trip-btn">＋ 新规划</button>
+    <div id="trip-list"></div>
+  </nav>
+
+  <!-- 左：聊天 -->
+  <section id="chat-pane">
+    <div id="messages"></div>
+    <div id="agent-status" class="muted hidden"></div>
+    <div id="composer">
+      <div id="previews"></div>
+      <div class="row">
+        <label id="upload-btn" title="上传行程截图">
+          📎<input type="file" id="file-input" accept="image/*" multiple hidden>
+        </label>
+        <textarea id="input" rows="2" placeholder="发文字或截图：行程、问题都行"></textarea>
+        <button id="send-btn">发送</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 中：时间线 -->
+  <section id="timeline-pane">
+    <h2>行程</h2>
+    <div id="versions"></div>
+    <div id="timeline"><p class="muted">发一份行程（文字或截图）开始体检。</p></div>
+  </section>
+
+  <!-- 右：地图 + 风险 -->
+  <section id="map-pane">
+    <div id="map"></div>
+    <div id="map-fallback" class="hidden muted small">
+      （未配置地图 Key，用示意模式：按坐标画当天点位和顺序）
+    </div>
+    <h2>风险 <span id="risk-count" class="muted small"></span></h2>
+    <div id="risks"><p class="muted">行程体检后显示分级风险。</p></div>
+  </section>
+</main>
+
+<!-- 命名弹窗（新建 / 重命名共用） -->
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <h3 id="modal-title">新建规划</h3>
+    <input id="modal-input" placeholder="给这次规划起个名字（可留空）">
+    <div class="modal-actions">
+      <button id="modal-cancel">取消</button>
+      <button id="modal-ok">确定</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

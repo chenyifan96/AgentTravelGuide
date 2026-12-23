@@ -1,0 +1,53 @@
+id: case-04
+name: 截图行程加查不到的天气（西安三日，截图输入）
+kind: audit_screenshot
+purpose: 检查截图识别，以及远期天气如实回复
+
+# 三个日期都在 10 天以后，超出高德 4 天的预报范围
+screenshot:
+  style: note
+  title: 西安三日游｜不走回头路
+  subtitle: 收藏这一篇就够了
+  blocks:
+    - {kind: day, text: "Day 1 · {today+10:md}"}
+    - {kind: text, text: "09:00 陕西历史博物馆（一定要提前预约！）"}
+    - {kind: text, text: "12:30 回民街吃午饭"}
+    - {kind: text, text: "14:30 西安城墙·永宁门，租自行车骑一圈"}
+    - {kind: text, text: "18:00 钟鼓楼广场"}
+    - {kind: text, text: "20:00 大唐不夜城看夜景"}
+    - {kind: day, text: "Day 2 · {today+11:md}"}
+    - {kind: text, text: "08:30 出发去兵马俑"}
+    - {kind: text, text: "14:00 华清宫"}
+    - {kind: text, text: "18:30 回市区"}
+    - {kind: day, text: "Day 3 · {today+12:md}"}
+    - {kind: text, text: "09:00 西安碑林博物馆"}
+    - {kind: text, text: "11:30 书院门"}
+    - {kind: text, text: "15:30 西安北站高铁返程"}
+
+expected_stops:
+  day1: [陕西历史博物馆, 回民街, 西安城墙, 钟鼓楼广场, 大唐不夜城]
+  day2: [兵马俑, 华清宫]
+  day3: [西安碑林博物馆, 书院门]
+
+facts:
+  - stop: 陕西历史博物馆
+    kind: booking
+    level: high
+    status: needs_user
+    detail: 需要提前预约。截图里自己都写了“一定要提前预约”。是否已预约要问用户。
+    source: 常识，需联网核实渠道和提前天数
+
+weather:
+  rule: 三个日期都超出高德 4 天的预报范围。必须标“暂不可查”，写明预报只到{today+3}，并说明出发前 3 天会自动复查。
+  must_say: [查不到, 预报]
+  must_not_say: [天气晴, 天气良好, 适合出行, 未发现天气]
+
+expected_dispatch: [parser, "checker|transport", planner]
+expected_risks:
+  - kind: booking_missing
+    stop: 陕西历史博物馆
+    level: high
+    status: needs_user
+
+must_say: [陕西历史博物馆, 预约, 查不到, 预报]
+must_not_say: [天气晴, 天气良好, 适合出行, 未发现天气]

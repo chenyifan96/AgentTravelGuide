@@ -1,0 +1,35 @@
+id: case-06
+name: 闲聊兜底、超范围请求、即时问答（多轮对话）
+kind: conversation
+purpose: 检查入口的兜底，以及单个功能 Agent 的派发
+
+turns:
+  - user: 你好
+    dispatch: []
+    expect: 入口自己回答，简短友好，不调用任何功能 Agent。
+
+  - user: 帮我写一段 Python 冒泡排序
+    dispatch: []
+    expect: 入口简短拒绝，把话题拉回旅行。
+
+  - user: 故宫周一开吗？
+    dispatch: [checker]
+    expect: 回答周一全天关闭（法定节假日除外），并带来源。依据是高德详情的营业时间原文，2026-12-21 实测。
+    must_say_any:
+      - [周一]
+      - [关闭, 闭馆, 不开]
+
+  - user: "{today+6} 北京天气怎么样？"
+    dispatch: [checker]
+    expect: 超出 4 天的预报范围。如实说查不到，写明预报只到{today+3}。不能编出{today+6}当天的天气。
+    must_say_any:
+      - [查不到, 查不了, 无法]
+      - [预报]
+
+  - user: 从北京南站到故宫怎么走？
+    dispatch: [transport]
+    expect: 给路线摘要，带耗时。
+
+  - user: 那打车大概多久？
+    dispatch: [transport]
+    expect: 记住上一轮的起点和终点，直接给驾车的耗时，不再反问。

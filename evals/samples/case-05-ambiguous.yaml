@@ -1,0 +1,24 @@
+id: case-05
+name: 缺日期、地点有歧义（文字输入）
+kind: audit_text
+purpose: 检查入口在信息不全时先追问，不急着派发
+
+input: |
+  帮我看看这个安排行不行：第一天 故宫、天坛、南锣鼓巷；第二天 西湖、灵隐寺。
+
+# 只跑第一轮：本例验证入口会先追问（缺日期、地点歧义），不验证后续体检
+stop_after: 1
+
+expected_dispatch: [parser]
+expect_ask_user: true
+expected_questions:
+  - 没有日期。要问是哪两天
+  - 故宫按北京理解。要向用户确认
+  - 第二天在杭州，北京到杭州的交通没有安排
+
+must_say_any:
+  - [几号, 哪天, 日期, 哪两天]
+must_not_say: [没有问题, 可以这么走, 未发现风险]
+
+notes:
+  - 这一轮不应该出现核查和交通的派发。信息补齐之后才进入行程体检的剧本。

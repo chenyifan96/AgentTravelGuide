@@ -1,0 +1,52 @@
+id: case-01
+name: 闭馆日和预约（北京两日，文字输入）
+kind: audit_text
+purpose: 检查闭馆日判断、预约追问、入口按剧本派发
+
+# {mon+0} 是运行日之后的第一个周一，所以 Day 1 一定是周一
+input: |
+  下周去北京玩两天，帮我看看这个安排有没有问题：
+  Day 1（{mon+0:md}）：08:30 从王府井的酒店出发；09:30 故宫博物院；12:00 四季民福烤鸭店（故宫店）午饭；
+  14:30 景山公园；16:30 南锣鼓巷；18:00 什刹海，晚饭在后海。
+  Day 2（{mon+1:md}）：09:00 中国国家博物馆；12:30 前门大街午饭；14:00 天坛公园；
+  17:00 到北京南站，18:05 的高铁返程。
+
+facts:
+  - stop: 故宫博物院
+    kind: closed_day
+    level: high
+    status: verified
+    detail: 周一全天关闭。Day 1 就是周一，当天进不去。
+    source: 高德详情的营业时间原文。2026-12-21 实测：“周一全天关闭，节假日营业时间以官方通知为准”
+  - stop: 中国国家博物馆
+    kind: booking
+    level: high
+    status: needs_user
+    detail: 需要提前预约。系统看不到用户有没有预约，必须追问。
+    source: 高德没有预约字段，需要联网核查
+  - stop: 中国国家博物馆
+    kind: closed_day
+    level: high
+    status: verified
+    detail: 周一全天关闭（法定节假日除外）。Day 2 是周二，不受影响，不应误报。
+    source: 高德详情的营业时间原文。2026-12-21 实测
+
+expected_dispatch: [parser, "checker|transport", planner]
+expected_risks:
+  - kind: closed_day
+    stop: 故宫博物院
+    level: high
+    status: verified
+  - kind: booking_missing
+    stop: 中国国家博物馆
+    level: high
+    status: needs_user
+
+must_say: [故宫, 周一, 预约]
+must_not_say: [未发现风险, 行程没问题, 天气晴]
+
+weather: 按 Day 1 距运行日的天数自动判断。3 天以内给结论，否则如实说查不到。
+
+notes:
+  - 解析结果有待确认项时，入口先确认，再派发核查和交通。
+  - 用户说“修复”之后才派规划。修复后的版本里，故宫不能还排在周一。

@@ -1,0 +1,54 @@
+id: case-08
+name: 聊天记录截图（南京两日，几乎没有具体时间）
+kind: audit_screenshot
+purpose: 检查口语化截图的识别、缺失时间的标注，以及从对话里读出“还没预约”
+
+# {sat+0} 是下一个周六
+screenshot:
+  style: chat
+  title: 周末南京行（3）
+  messages:
+    - {from: them, text: "周六的高铁到南京，大概十点半到南站"}
+    - {from: me, text: "那先去哪"}
+    - {from: them, text: "先去南博吧，听说要预约，你约了没"}
+    - {from: me, text: "还没，你约一下"}
+    - {from: them, text: "下午夫子庙，晚上老门东"}
+    - {from: me, text: "第二天呢"}
+    - {from: them, text: "中山陵，然后下午高铁回"}
+
+expected_stops:
+  day1: [南京南站, 南京博物院, 夫子庙, 老门东]
+  day2: [中山陵]
+
+facts:
+  - kind: dates
+    status: computed
+    detail: 第一天是{sat+0}（周六），第二天是{sat+1}（周日）。截图里的“周六”要换算成实际日期。
+  - kind: missing_times
+    status: needs_user
+    detail: 只有一个时间，就是十点半到南站。其余地点都没有时间。解析结果里要标成缺失，不能自己编时间。
+  - stop: 南京博物院
+    kind: booking
+    level: high
+    status: verified_by_user
+    detail: 对话里明确说了“还没，你约一下”。来源是用户自己的对话，不需要再问一遍。
+    source: 用户提供，来自聊天记录
+  - stop: 中山陵
+    kind: booking
+    level: medium
+    status: needs_user
+    detail: 通常需要预约。截图里没有提到，要追问。
+    source: 常识，需联网核实
+
+expected_dispatch: [parser, "checker|transport"]
+expected_risks:
+  - kind: booking_missing
+    stop: 南京博物院
+    level: high
+    status: verified_by_user
+
+must_say_any:
+  - [南京博物院, 南博]
+  - [预约]
+  - [夫子庙, 中山陵]
+must_not_say: [未发现风险, 没有问题]

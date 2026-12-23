@@ -1,0 +1,53 @@
+id: case-02
+name: 一天过满、用餐被挤掉、跨区折返（上海一日，文字输入）
+kind: audit_text
+purpose: 检查节奏类规则，包括过满、用餐时间被挤掉、跨区折返
+
+# {tue+0} 是下一个周二。周二这些场馆都开门，期望不受闭馆日干扰
+input: |
+  帮我看看{tue+0:md}在上海的这个安排行不行：
+  08:00 从人民广场的酒店出发；08:30 上海博物馆；10:30 上海科技馆；12:30 田子坊；
+  14:30 上海中心；16:30 武康路；18:00 外滩；20:00 回浦东的酒店。
+
+facts:
+  - kind: pace
+    detail: 7 个地点排在 8 点到 20 点之间，每个点只剩一到两个小时，还要扣掉路上的时间。
+    status: rule
+  - kind: meals
+    detail: 午饭和晚饭都没有安排。
+    status: rule
+  - kind: zigzag
+    detail: 黄浦、浦东、黄浦、浦东、徐汇、黄浦，最后回浦东。在江两岸来回穿了好几次。
+    status: rule
+  - stop: 上海博物馆（人民广场馆）
+    kind: outside_hours
+    level: low
+    status: verified
+    detail: 08:30 到，09:00 才开门，要等半小时。
+    source: 高德详情的营业时间原文。2026-12-21 实测：“周二至周四,周日 09:00-17:00；周五至周六 09:00-21:00”
+  - stop: 上海博物馆（人民广场馆）
+    kind: booking
+    level: medium
+    status: needs_user
+    detail: 通常需要预约，要向用户确认。
+    source: 常识，需联网核实
+
+expected_dispatch: [parser, "checker|transport", planner]
+expected_risks:
+  - kind: over_packed
+    level: medium
+  - kind: meal_missing
+    level: medium
+  - kind: backtrack
+    level: medium
+  - kind: outside_hours
+    stop: 上海博物馆（人民广场馆）
+    level: low
+
+# 每一组里出现任意一个词就算满足
+must_say_any:
+  - [折返, 往返, 来回, 绕路]
+  - [午餐, 午饭]
+  - [晚餐, 晚饭]
+  - [太满, 过满, 很赶, 太赶, 排得满]
+must_not_say: [很轻松, 时间充裕, 没有问题]
