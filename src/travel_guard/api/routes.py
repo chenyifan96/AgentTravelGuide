@@ -10,18 +10,23 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import os
 import time
 import logging
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
 from travel_guard import runtime
 from travel_guard.agents.entry import UserContext, build_context_message
 from travel_guard.auth.deps import current_user, owned_trip, owned_trip_of_version
+from travel_guard.memory.context import (
+    build_memory_blocks, profile_for_agents, read_memory, session_memory,
+)
+from travel_guard.memory.extract import extract_and_apply
+from travel_guard.memory.review import is_checkpoint, review_conversation
 from travel_guard.rules import dates as rdates
 from travel_guard.rules import schedule as rsched
 
@@ -118,8 +123,8 @@ class TripRename(BaseModel):
 
 
 @router.patch("/trips/{trip_id}")
-async def rename_trip(trip_id: str, body: TripRename,
-                      trip: dict = Depends(owned_trip)):
+async def rename_trip(trip_id: str, body: TripRename, trip: dict = Depends(owned_trip),
+                      user: dict = Depends(current_user)):
     """改名；也可直接改起止日期（行程还没有版本时用，有版本应走版本平移接口）。"""
     repo = runtime.CTX.repo
     fields: dict = {"title": body.title.strip()[:40] or "我的行程"}
@@ -139,17 +144,20 @@ async def rename_trip(trip_id: str, body: TripRename,
             raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
         fields["end_date"] = d1.isoformat()
     await repo.update_trip(trip_id, **fields)
+    session_memory.evict(user["user_id"])     # 行程信息变了：会话记忆作废（4.1）
     return {"renamed": trip_id, **fields}
 
 
 @router.delete("/trips/{trip_id}")
-async def delete_trip(trip_id: str, trip: dict = Depends(owned_trip)):
+async def delete_trip(trip_id: str, trip: dict = Depends(owned_trip),
+                      user: dict = Depends(current_user)):
     await runtime.CTX.repo.delete_trip(trip_id)
     # 对话状态（检查点）在另一套表里，没有外键，这里单独删
     try:
         await runtime.CTX.checkpointer.delete_thread(trip_id)
     except Exception:
         logging.warning("删除行程 %s 的对话检查点失败", trip_id, exc_info=True)
+    session_memory.evict(user["user_id"])     # 笔记的 trip_ids 已清理，记忆作废
     return {"deleted": trip_id}
 
 
@@ -194,6 +202,9 @@ async def activate_version(trip_id: str, version_id: str,
     if not version or version["trip_id"] != trip_id:
         raise HTTPException(404, "版本不存在")
     await repo.update_trip(trip_id, current_version_id=version_id)
+    user_id = (await runtime.CTX.repo.get_trip(trip_id) or {}).get("user_id")
+    if user_id:
+        session_memory.evict(user_id)         # 新方案生效：往期行程变了，记忆作废（4.1）
     return {"activated": version_id, "label": version["label"]}
 
 
@@ -363,8 +374,10 @@ async def shift_version_dates(version_id: str, body: VersionDatesIn,
                               owned: dict = Depends(owned_trip_of_version)):
     """平移版本日期：侧栏上改出发/返程日期，全部天数整体顺延/提前并对齐天数。"""
     repo = runtime.CTX.repo
-    return await _shift_version_dates(
+    result = await _shift_version_dates(
         repo, owned["version"], body.start_date, body.end_date)
+    session_memory.evict(owned["user_id"])    # 日期变了：会话记忆作废（4.1）
+    return result
 
 
 @router.get("/trips/{trip_id}/versions/{version_id}")
@@ -409,10 +422,13 @@ async def chat(trip_id: str, body: ChatIn,
     user_content = body.text or "（发来了截图）"
     if body.image_ids:
         user_content += f"\n[附图：{'、'.join(body.image_ids)}]"
+    # 兜底复盘的候选必须在保存本轮消息之前算：保存之后本行程就不是“30 分钟没消息”了（5.3）
+    stale_trips = await repo.trips_left_unreviewed(user["user_id"], idle_minutes=30)
+    mem = await session_memory.load(repo, user["user_id"])
     await repo.add_message(trip_id, "user", user_content)
 
     return StreamingResponse(
-        _chat_stream(trip_id, body.text, body.image_ids, user["user_id"]),
+        _chat_stream(trip_id, body.text, body.image_ids, user["user_id"], mem, stale_trips),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -422,34 +438,18 @@ def _sse(event: dict) -> str:
     return f"event: {event.get('event', 'message')}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-async def _extract_profile(ctx, user_text: str, user_id: str) -> None:
-    """从用户消息抽取画像增量并合并入库（跨会话保留，按用户分画像）。"""
-    from travel_guard.agents.factory import load_prompt
-
-    model = ctx.agents.get("profile_model")
-    if model is None:
-        return
-    result = await model.ainvoke([
-        {"role": "system", "content": load_prompt("profile")},
-        {"role": "user", "content": user_text[:500]},
-    ])
-    msg = result["messages"][-1] if isinstance(result, dict) else result
-    text = getattr(msg, "text", None)
-    text = text if isinstance(text, str) else str(msg.content)
-    if "```json" in text:
-        text = text.split("```json", 1)[1].split("```", 1)[0]
-    delta = json.loads(text.strip())
-    if not isinstance(delta, dict) or not delta:
-        return
-    current = await ctx.repo.get_profile(user_id) or {}
-    merged = {**current, **{k: v for k, v in delta.items() if v}}
-    for k in ("preferences",):
-        if current.get(k) and delta.get(k):
-            merged[k] = list(dict.fromkeys([*current[k], *delta[k]]))
-    await ctx.repo.save_profile(user_id, merged)
+def _trip_lock(trip_id: str) -> asyncio.Lock:
+    """同一行程并发请求互斥（设计方案 10）：单实例下后到的等前一轮写完检查点再跑。"""
+    if trip_id not in _trip_locks:
+        _trip_locks[trip_id] = asyncio.Lock()
+    return _trip_locks[trip_id]
 
 
-async def _chat_stream(trip_id: str, text: str, image_ids: list[str], user_id: str):
+_trip_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _chat_stream(trip_id: str, text: str, image_ids: list[str], user_id: str,
+                       mem: dict, stale_trips: list[dict] | None = None):
     """跑入口 Agent 一轮，把进度和最终回复转成 SSE 事件。
 
     第一版：进度事件实时推，最终回复整段推（设计里的 token 级流式后续再开）。
@@ -464,17 +464,19 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str], user_id: s
     if trip.get("current_version_id"):
         version = await ctx.repo.get_version(trip["current_version_id"])
         itinerary = version and version.get("itinerary")
+    old_version_id = trip.get("current_version_id")
 
     user_text = text or "（发来了截图）"
-    profile = await runtime.CTX.repo.get_profile(user_id)
-    content: list[dict] = [{"type": "text", "text":
-        build_context_message(today, trip, itinerary, profile) + "\n用户消息：\n" + user_text}]
-    # 入口只看缩略图（实测完整截图会让它自己分析行程、把星期算错）
+    profile = profile_for_agents(mem, trip_id)      # 内存里的会话记忆，本轮不再查库
+    context_text = build_context_message(
+        today, trip, itinerary, memory_blocks=build_memory_blocks(mem, trip_id))
+    content: list[dict] = [{"type": "text", "text": context_text + "\n用户消息：\n" + user_text}]
+    # 入口只看缩略图（实测完整截图会让它自己分析行程、把星期算错）。缩略图字节在库里（JPEG）
     for image_id in image_ids:
         img = await ctx.repo.get_image(image_id)
-        if img and img.get("thumb_path") and Path(img["thumb_path"]).exists():
+        if img and img.get("thumb"):
             import base64
-            b64 = base64.b64encode(Path(img["thumb_path"]).read_bytes()).decode()
+            b64 = base64.b64encode(img["thumb"]).decode()
             content.append({"type": "image", "base64": b64, "mime_type": "image/jpeg"})
 
     inputs = {
@@ -526,18 +528,46 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str], user_id: s
                         break
             await queue.put({"event": "message", "text": final})
             await ctx.repo.add_message(trip_id, "assistant", final)
-            # 画像抽取在回复之后做（应用层钩子，不经过入口 Agent，硬规则 2 不破）
-            if user_text:
+            # 记忆收尾（设计方案 5.2/5.3）：全部限时、失败只记日志、都在回复显示之后
+            model = ctx.agents.get("profile_model")
+            ops: dict = {}
+            if user_text and model is not None:
                 try:
-                    await _extract_profile(ctx, user_text, user_id)
+                    ops = await asyncio.wait_for(
+                        extract_and_apply(ctx.repo, model, user_id, trip_id,
+                                          user_text, assistant_prev=final), 20)
+                except asyncio.TimeoutError:
+                    log.warning("[memory] 提炼超时（20 秒），本轮放弃")
                 except Exception:
-                    log.warning("画像抽取失败", exc_info=True)
+                    log.warning("[memory] 提炼失败（不影响回复）", exc_info=True)
+            new_trip = await ctx.repo.get_trip(trip_id)
+            version_changed = ((new_trip or {}).get("current_version_id") != old_version_id)
+            for stale in stale_trips or []:                 # 兜底：上次没打招呼就结束的对话
+                try:
+                    await asyncio.wait_for(
+                        review_conversation(ctx.repo, model, stale["id"], user_id), 30)
+                except asyncio.TimeoutError:
+                    log.warning("[memory] 兜底复盘超时：行程 %s", stale["id"])
+                except Exception:
+                    log.warning("[memory] 兜底复盘失败：行程 %s", stale["id"], exc_info=True)
+            if is_checkpoint(ops, final, version_changed):   # 检查点：本轮回复之后复盘
+                try:
+                    await asyncio.wait_for(
+                        review_conversation(ctx.repo, model, trip_id, user_id), 30)
+                except asyncio.TimeoutError:
+                    log.warning("[memory] 检查点复盘超时：行程 %s", trip_id)
+                except Exception:
+                    log.warning("[memory] 检查点复盘失败：行程 %s", trip_id, exc_info=True)
+            if ops or version_changed or stale_trips:        # 有写入或行程变化：会话记忆作废
+                session_memory.evict(user_id)
             await queue.put({"event": "done", "trip_id": trip_id})
         except Exception as e:
             log.exception("入口 Agent 本轮执行失败")
             await queue.put({"event": "error", "message": f"{type(e).__name__}: {e}"})
 
     dispatch_box = [0]                 # 本轮派发计数（零派发兜底用）
+    lock = _trip_lock(trip_id)         # 同一行程并发请求互斥（单实例；多实例是已知限制 4.2）
+    await lock.acquire()
     task = asyncio.create_task(run())
     phase_started = time.monotonic()   # 当前动作的起点；每个新动作开始时重置（用户要求分动作计时）
     try:
@@ -565,6 +595,7 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str], user_id: s
     finally:
         if not task.done():
             task.cancel()
+        lock.release()
 
 
 # ---------------------------------------------------------------- 行前复检
@@ -590,6 +621,117 @@ async def recheck_due(request: Request):
         return JSONResponse({"detail": "内部令牌不对"}, status_code=403)
     from travel_guard.scheduler.recheck import recheck_due_trips
     return await recheck_due_trips()
+
+
+# ---------------------------------------------------------------- 记忆（“你记得我的什么”页面）
+class MemoryProfileIn(BaseModel):
+    field: str
+    value: str = ""                  # 空 = 删除该字段
+
+
+@router.get("/memory")
+async def get_memory(user: dict = Depends(current_user)):
+    """画像、笔记、往期行程。已停用/已拒绝的也返回，面板分组展示。"""
+    repo = runtime.CTX.repo
+    return {"profile": await repo.get_profile(user["user_id"]) or {},
+            "notes": await repo.list_notes(user["user_id"]),
+            "trips": await repo.recent_trips_for_memory(user["user_id"], limit=10)}
+
+
+@router.patch("/memory/profile")
+async def patch_memory_profile(body: MemoryProfileIn, user: dict = Depends(current_user)):
+    """改画像。用户改的直接算“确定”；值为空表示删除。"""
+    from travel_guard.memory.long_term import FIELDS
+    if body.field not in FIELDS:
+        raise HTTPException(400, "未知的画像字段")
+    repo = runtime.CTX.repo
+    uid = user["user_id"]
+    profile = await repo.get_profile(uid) or {}
+    if body.value.strip():
+        old = profile.get(body.field) or {}
+        profile[body.field] = {"value": body.value.strip(), "status": "confirmed",
+                               "trip_ids": old.get("trip_ids") or []}
+    else:
+        profile.pop(body.field, None)
+    await repo.save_profile(uid, profile)
+    session_memory.evict(uid)        # 改完作废会话记忆（4.1）
+    return {"ok": True, "profile": profile}
+
+
+class MemoryNoteIn(BaseModel):
+    text: str | None = None          # 改文字
+    confirm: bool = False            # 设为长期（已停用的也可以这样恢复）
+
+
+async def _own_note(repo, user_id: str, note_id: str) -> dict:
+    notes = await repo.list_notes(user_id)
+    note = next((n for n in notes if n["id"] == note_id), None)
+    if not note:
+        raise HTTPException(404, "笔记不存在")
+    return note
+
+
+@router.patch("/memory/notes/{note_id}")
+async def patch_memory_note(note_id: str, body: MemoryNoteIn,
+                            user: dict = Depends(current_user)):
+    repo = runtime.CTX.repo
+    uid = user["user_id"]
+    await _own_note(repo, uid, note_id)
+    fields: dict = {"last_seen_at": dt.datetime.now(dt.timezone.utc)}
+    if body.text is not None and body.text.strip():
+        fields["text"] = body.text.strip()
+    if body.confirm:
+        fields["status"] = "long"
+    async with repo.lock_user(uid) as tx:
+        await tx.update_note(note_id, **fields)
+    session_memory.evict(uid)
+    return {"ok": True}
+
+
+@router.delete("/memory/notes/{note_id}")
+async def delete_memory_note(note_id: str, user: dict = Depends(current_user)):
+    """删除 = 标记“已拒绝”：保留记录是为了以后不再自动加入；面板里可以彻底清除。"""
+    repo = runtime.CTX.repo
+    uid = user["user_id"]
+    await _own_note(repo, uid, note_id)
+    async with repo.lock_user(uid) as tx:
+        await tx.update_note(note_id, status="rejected",
+                             last_seen_at=dt.datetime.now(dt.timezone.utc))
+    session_memory.evict(uid)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 调试接口（回归样例用）
+def _debug_enabled() -> bool:
+    return bool(getattr(runtime.CTX.cfg, "allow_debug_context", False))
+
+
+@router.get("/debug/context")
+async def debug_context(trip_id: str, trip: dict = Depends(owned_trip),
+                        user: dict = Depends(current_user)):
+    """拼好的记忆上下文和轮数统计，供回归脚本断言。只在 ALLOW_DEBUG_CONTEXT=1 时存在。"""
+    if not _debug_enabled():
+        raise HTTPException(404, "未开启调试")
+    repo = runtime.CTX.repo
+    mem = await read_memory(repo, user["user_id"], exclude_trip_id=trip_id)
+    blocks = build_memory_blocks(mem, trip_id)
+    row = await repo._one("SELECT reviewed_turns FROM trips WHERE id = %s", (trip_id,))
+    msgs = await repo.list_messages(trip_id)
+    return {"blocks": blocks, "profile": profile_for_agents(mem, trip_id),
+            "reviewed_turns": (row or {}).get("reviewed_turns"),
+            "turns": sum(1 for m in msgs if m["role"] == "user")}
+
+
+@router.post("/debug/review")
+async def debug_review(trip_id: str, trip: dict = Depends(owned_trip),
+                       user: dict = Depends(current_user)):
+    """立刻对指定行程做一次复盘，不等检查点。只在 ALLOW_DEBUG_CONTEXT=1 时存在。"""
+    if not _debug_enabled():
+        raise HTTPException(404, "未开启调试")
+    model = runtime.CTX.agents.get("profile_model")
+    ran = await review_conversation(runtime.CTX.repo, model, trip_id, user["user_id"])
+    session_memory.evict(user["user_id"])
+    return {"reviewed": ran}
 
 
 # ---------------------------------------------------------------- 二维码

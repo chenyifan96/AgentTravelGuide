@@ -47,5 +47,7 @@ async def db():
     await migrate(TEST_DSN)
     from travel_guard.storage.db import Repo
     async with Repo(TEST_DSN) as repo:
+        # 004 起 trips.user_id 非空：给测试准备一个默认账号，用例里用 repo.default_user_id 建行程
+        repo.default_user_id = await repo.create_user("fixture@travelguard.dev", "fixture-hash")
         yield repo
     await conn.close()

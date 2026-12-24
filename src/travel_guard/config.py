@@ -45,6 +45,7 @@ class Settings(BaseSettings):
 
     # ---- 账号与安全 ----
     cron_token: str = ""       # 定时复检接口 /api/recheck/due 的内部令牌；为空则该接口一律 403
+    allow_debug_context: bool = False   # /api/debug/* 调试接口的开关（记忆回归样例用；生产不开）
 
     # ---- 数据库 ----
     database_url: str = "postgresql:///travel_guard"   # 云上形如 postgresql://用户:密码@主机:5432/库名

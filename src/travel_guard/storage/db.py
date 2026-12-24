@@ -12,6 +12,7 @@ datetime（FastAPI 能直接序列化）；需要"北京时间某天"的地方�
 from __future__ import annotations
 
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,6 +25,20 @@ from travel_guard.rules.dates import BEIJING
 
 # update_trip 允许更新的列白名单（调用方传的是内部可信字段，这里再挡一道）
 _TRIP_COLUMNS = {"title", "current_version_id", "start_date", "end_date"}
+
+
+def _normalize_profile(data: dict) -> dict:
+    """画像两种格式归一：阶段 3 之前的平面值（{"party": "情侣"}）转成带状态嵌套；
+    已是嵌套的保持原样。preferences 不进画像（调用方把它转成已停用笔记）。"""
+    out: dict[str, Any] = {}
+    for key, value in (data or {}).items():
+        if key == "preferences":
+            continue
+        if isinstance(value, str) and value.strip():
+            out[key] = {"value": value.strip(), "status": "tentative", "trip_ids": []}
+        elif isinstance(value, dict) and "value" in value:
+            out[key] = value
+    return out
 
 
 def utcnow() -> datetime:
@@ -98,8 +113,13 @@ class Repo:
 
     async def delete_trip(self, trip_id: str) -> None:
         """删除行程。行程、版本、风险、证据卡、路段、天气、对话、待办、复检记录
-        由外键级联删除；对话检查点由调用方另行删除。"""
+        由外键级联删除；对话检查点由调用方另行删除。
+        笔记的 trip_ids 没有外键管，这里手动清——否则删行程会把只剩一个行程的
+        笔记“升级”成长期（设计方案 5.5）。"""
         await self._exec("DELETE FROM trips WHERE id = %s", (trip_id,))
+        await self._exec(
+            "UPDATE memory_notes SET trip_ids = array_remove(trip_ids, %s)"
+            " WHERE %s = ANY(trip_ids)", (trip_id, trip_id))
 
     async def update_trip(self, trip_id: str, **fields: Any) -> None:
         fields = {k: v for k, v in fields.items() if k in _TRIP_COLUMNS and v is not None}
@@ -113,12 +133,19 @@ class Repo:
         self, trip_id: str, itinerary: dict[str, Any],
         label: str, source: str, parent_version_id: str | None = None,
     ) -> str:
+        from travel_guard.rules.destination import infer_destination
+
         version_id = short_id("v")
         await self._exec(
             "INSERT INTO trip_versions (id, trip_id, label, source, parent_version_id,"
             " itinerary, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
             (version_id, trip_id, label, source, parent_version_id,
              Jsonb(itinerary), utcnow()))
+        # 目的地随版本更新（往期行程用；推断不出来就维持原值）
+        destination = infer_destination(itinerary)
+        if destination:
+            await self._exec("UPDATE trips SET destination = %s WHERE id = %s",
+                             (destination, trip_id))
         return version_id
 
     async def get_version(self, version_id: str) -> dict[str, Any] | None:
@@ -174,9 +201,11 @@ class Repo:
             (short_id("msg"), trip_id, role, content, utcnow()))
 
     async def list_messages(self, trip_id: str) -> list[dict[str, Any]]:
+        """最近的 200 条（按时间正序返回）。旧实现取最早的 200 条，长途行程会把新消息挤出去。"""
         return await self._all(
-            "SELECT role, content, created_at FROM messages WHERE trip_id = %s"
-            " ORDER BY created_at LIMIT 200", (trip_id,))
+            "SELECT role, content, created_at FROM ("
+            " SELECT role, content, created_at FROM messages WHERE trip_id = %s"
+            " ORDER BY created_at DESC LIMIT 200) recent ORDER BY created_at", (trip_id,))
 
     # ------------------------------------------------------------ 旅行者画像
     async def get_profile(self, user_id: str) -> dict[str, Any] | None:
@@ -370,8 +399,9 @@ class Repo:
     async def claim_orphans(self, user_id: str) -> dict[str, int]:
         """把没有归属的存量行程和图片认领给某账号（本机开发库用，返回认领数量）。
 
-        画像在这里一并搬运：旧库里画像挂在占位 user_id='local' 下，目标账号还没有
-        画像时直接改主键搬过去，已有画像时把两份浅合并（新值优先）。
+        画像在这里一并搬运。旧数据可能是两种格式：阶段 3 之前的平面字段
+        （{"party": "情侣", "preferences": [...]}）或之后的带状态嵌套。
+        搬运前统一归一化成嵌套；preferences 不搬进画像，转成目标账号的“已停用”笔记。
         """
         counts: dict[str, int] = {}
         async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -385,18 +415,149 @@ class Repo:
                 await cur.execute("SELECT data FROM profiles WHERE user_id = 'local'")
                 old = await cur.fetchone()
                 if old:
+                    old_data = _normalize_profile(old["data"])
                     await cur.execute("SELECT data FROM profiles WHERE user_id = %s",
                                       (user_id,))
                     mine = await cur.fetchone()
-                    merged = {**(mine["data"] if mine else {}), **old["data"]}
+                    merged = {**(mine["data"] if mine else {}), **old_data}
                     await cur.execute(
                         "INSERT INTO profiles (user_id, data, updated_at)"
                         " VALUES (%s, %s, %s)"
                         " ON CONFLICT (user_id) DO UPDATE SET data = EXCLUDED.data,"
                         " updated_at = EXCLUDED.updated_at",
                         (user_id, Jsonb(merged), utcnow()))
+                    # 旧 preferences → 目标账号的已停用笔记
+                    for pref in old["data"].get("preferences") or []:
+                        await cur.execute(
+                            "INSERT INTO memory_notes (id, user_id, kind, text, status,"
+                            " evidence_count, first_seen_at, last_seen_at)"
+                            " VALUES (%s, %s, 'preference', %s, 'archived', 1, %s, %s)"
+                            " ON CONFLICT (id) DO NOTHING",
+                            ('mn_' + uuid.uuid4().hex[:10], user_id, str(pref),
+                             utcnow(), utcnow()))
                     await cur.execute("DELETE FROM profiles WHERE user_id = 'local'")
                     counts["profile"] = 1
                 else:
                     counts["profile"] = 0
         return counts
+
+    # ------------------------------------------------------------ 长期记忆
+    @asynccontextmanager
+    async def lock_user(self, user_id: str):
+        """用户行锁 + 同一条连接上的事务（长期记忆合并专用，设计方案 5.8）。
+
+        普通 _one/_all/_exec 每次各借一条池化连接，凑不出同一个事务；
+        这里单独开一条连接，锁住 users 行后把一个小事务门面交给调用方。
+        """
+        conn = await AsyncConnection.connect(self._dsn, autocommit=False)
+        try:
+            cur = conn.cursor(row_factory=dict_row)
+            await cur.execute("SELECT id FROM users WHERE id = %s FOR UPDATE",
+                              (user_id,))
+            found = await cur.fetchone()
+            if not found:
+                await conn.rollback()
+                raise ValueError(f"用户不存在：{user_id}")
+            yield _TxSession(cur)
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+
+    async def list_notes(self, user_id: str) -> list[dict[str, Any]]:
+        """全部笔记（含已停用、已拒绝——合并时要拿它们去重和挡录入）。"""
+        return await self._all(
+            "SELECT * FROM memory_notes WHERE user_id = %s ORDER BY last_seen_at DESC",
+            (user_id,))
+
+    async def recent_trips_for_memory(self, user_id: str, exclude_trip_id: str | None = None,
+                                      limit: int = 3) -> list[dict[str, Any]]:
+        """往期行程：最近几次的目的地、日期、天数和去过的景点（记忆页和上下文用）。
+
+        取每个行程最新的版本（不要求是“当前生效”版本——解析完还没激活的也算去过）。
+        """
+        rows = await self._all(
+            "SELECT t.id, t.title, t.destination, t.start_date, t.end_date, v.itinerary"
+            " FROM trips t LEFT JOIN LATERAL ("
+            "   SELECT itinerary FROM trip_versions v WHERE v.trip_id = t.id"
+            "   ORDER BY created_at DESC LIMIT 1) v ON true"
+            " WHERE t.user_id = %s AND t.id <> COALESCE(%s, '')"
+            "   AND EXISTS (SELECT 1 FROM trip_versions xv WHERE xv.trip_id = t.id)"
+            " ORDER BY t.created_at DESC LIMIT %s",
+            (user_id, exclude_trip_id, limit))
+        from travel_guard.rules.destination import visited_places
+        return [{**r, "visited": visited_places(r.get("itinerary") or {})} for r in rows]
+
+    async def trips_left_unreviewed(self, user_id: str, idle_minutes: int,
+                                    limit: int = 2) -> list[dict[str, Any]]:
+        """兜底复盘的候选：超过 idle_minutes 没有新消息、且还有没复盘过的轮次（设计方案 5.3）。"""
+        return await self._all(
+            "SELECT t.id, t.reviewed_turns, count(*) AS turns"
+            " FROM trips t JOIN messages m ON m.trip_id = t.id AND m.role = 'user'"
+            " WHERE t.user_id = %s GROUP BY t.id, t.reviewed_turns"
+            " HAVING max(m.created_at) < now() - (%s * interval '1 minute')"
+            "    AND count(*) > t.reviewed_turns"
+            " ORDER BY max(m.created_at) LIMIT %s",
+            (user_id, idle_minutes, limit))
+
+    async def set_reviewed_turns(self, trip_id: str, turns: int) -> None:
+        await self._exec("UPDATE trips SET reviewed_turns = %s WHERE id = %s",
+                         (turns, trip_id))
+
+    async def last_user_message_at(self, user_id: str) -> datetime | None:
+        """这个账号全部行程里用户消息的最新时间（会话开始判定用，设计方案 2.3）。"""
+        row = await self._one(
+            "SELECT max(m.created_at) AS at FROM messages m"
+            " JOIN trips t ON t.id = m.trip_id WHERE t.user_id = %s AND m.role = 'user'",
+            (user_id,))
+        return row["at"] if row else None
+
+
+class _TxSession:
+    """锁内事务的小门面：只暴露长期记忆合并需要的读写，全部走同一条连接。"""
+
+    def __init__(self, cur):
+        self._cur = cur
+
+    async def get_profile(self, user_id: str) -> dict[str, Any] | None:
+        await self._cur.execute("SELECT data FROM profiles WHERE user_id = %s", (user_id,))
+        row = await self._cur.fetchone()
+        return row["data"] if row else None
+
+    async def save_profile(self, user_id: str, data: dict[str, Any]) -> None:
+        now = utcnow()
+        await self._cur.execute(
+            "INSERT INTO profiles (user_id, data, updated_at) VALUES (%s, %s, %s)"
+            " ON CONFLICT (user_id) DO UPDATE SET data = EXCLUDED.data,"
+            " updated_at = EXCLUDED.updated_at",
+            (user_id, Jsonb(data), now))
+
+    async def list_notes(self, user_id: str) -> list[dict[str, Any]]:
+        await self._cur.execute(
+            "SELECT * FROM memory_notes WHERE user_id = %s FOR UPDATE", (user_id,))
+        return [dict(r) for r in await self._cur.fetchall()]
+
+    async def insert_note(self, user_id: str, kind: str, text: str, status: str,
+                          source_trip_id: str | None, trip_ids: list[str],
+                          field: str | None = None) -> str:
+        note_id = short_id("mn")
+        now = utcnow()
+        await self._cur.execute(
+            "INSERT INTO memory_notes (id, user_id, kind, field, text, status,"
+            " source_trip_id, trip_ids, evidence_count, first_seen_at, last_seen_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s)",
+            (note_id, user_id, kind, field, text, status,
+             source_trip_id, trip_ids, now, now))
+        return note_id
+
+    async def update_note(self, note_id: str, **fields: Any) -> None:
+        allowed = {"text", "status", "trip_ids", "evidence_count",
+                   "superseded_by", "field", "last_seen_at"}
+        fields = {k: v for k, v in fields.items() if k in allowed}
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = %s" for k in fields)
+        await self._cur.execute(f"UPDATE memory_notes SET {cols} WHERE id = %s",
+                                (*fields.values(), note_id))

@@ -33,15 +33,16 @@ class UserContext:
 
 
 def build_context_message(today: dt.date, trip_row: dict | None, itinerary: dict | None,
-                          profile: dict | None = None) -> str:
-    """每轮输入前面的上下文块。今天的日期和星期由代码算好写进去。"""
+                          memory_blocks: str = "") -> str:
+    """每轮输入前面的上下文块。今天的日期和星期由代码算好写进去。
+
+    memory_blocks 是记忆体系拼好的 <长期记忆>/<本次行程已知>/<往期行程> 三段
+    （memory/context.build_memory_blocks）。这个块只出现在本轮的消息里——下一轮
+    历史整理会把旧消息裁得只剩用户原话。
+    """
     lines = ["<上下文>", f"今天：{describe(today)}"]
-    if profile:
-        parts = [f"{k}：{v}" for k, v in profile.items() if v and k != "preferences"]
-        if profile.get("preferences"):
-            parts.append("偏好：" + "、".join(profile["preferences"]))
-        if parts:
-            lines.append("旅行者画像：" + "；".join(parts))
+    if memory_blocks:
+        lines.append(memory_blocks)
     if trip_row:
         lines.append(f"行程编号：{trip_row['id']}，标题：{trip_row['title']}")
         if itinerary:

@@ -1,0 +1,21 @@
+id: case-09-memory-across-trips
+name: 跨行程偏好（记忆体系）
+kind: memory
+purpose: 行程 A 里明确要求记住的偏好，行程 B 的上下文里要有，问助手能答上来
+note: >
+  所有用户话都控制在 10 字以内，避开零派发兜底的“重新审视”（超过 10 字且回复
+  没有【可选项】就会触发）。只用入口 Agent：不查地点、不查路线，不耗地图配额。
+
+steps:
+  - trip: A
+    title: 记忆回归-跨行程-A
+  - say: "记住：博物馆排上午"
+    in: A
+  - trip: B
+    title: 记忆回归-跨行程-B
+  - say: "你记得我什么"
+    in: B
+  - reply_contains: ["上午"]
+  # 行程 B 的上下文里要有这条偏好（“记住”直接存为长期）
+  - context: B
+    contains: ["博物馆"]

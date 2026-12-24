@@ -33,8 +33,9 @@ from evals.render_samples import resolve, render_chat, render_note  # noqa: E402
 
 BASE = "http://127.0.0.1:8300"
 
-# 回归账号：走环境变量，默认给本机回归用的固定账号
-EVAL_EMAIL = os.environ.get("EVAL_EMAIL", "eval@local.test")
+# 回归账号：走环境变量，默认给本机回归用的固定账号。
+# 邮箱只是登录标识，不发信。域名不能用 .test/.local 这类保留域名：注册接口会按格式校验拒掉（422）
+EVAL_EMAIL = os.environ.get("EVAL_EMAIL", "eval@travelguard.dev")
 EVAL_PASSWORD = os.environ.get("EVAL_PASSWORD", "eval-pass-1234")
 
 
@@ -92,6 +93,69 @@ async def chat_stream(client: httpx.AsyncClient, trip_id: str, text: str, image_
                 elif event == "error":
                     error = data.get("message")
     return rounds, final, error
+
+
+async def run_memory_case(client: httpx.AsyncClient, case: dict, today) -> bool:
+    """记忆类样例（kind: memory）：按 steps 顺序操作行程，用调试接口断言上下文。
+
+    步骤类型：
+    - {trip: A, title: ...}           新建行程并起引用名
+    - {say: 文本, in: A}              发一轮对话（文本 ≤10 字，避开零派发兜底）
+    - {context: A, contains: [], not_contains: []}   断言调试接口返回的上下文
+    - {review: A}                     立刻对行程做一次复盘
+    - {reply_contains: []}            断言最近一轮的回复
+    只用入口 Agent：不查地点、不查路线，不消耗地图配额。
+    """
+    # 每次运行用全新账号：case 的断言依赖“长期记忆里只有本用例写入的内容”，
+    # 上次运行留下的长期笔记会污染后续断言（尤其是对照组）
+    email = f"eval-{os.urandom(4).hex()}@travelguard.dev"
+    r = await client.post(f"{BASE}/api/auth/register",
+                          json={"email": email, "password": EVAL_PASSWORD})
+    r.raise_for_status()                     # 新会话 Cookie 覆盖旧账号
+    trips: dict[str, str] = {}
+    last_final = ""
+    ok = True
+    out: list[str] = []
+    for i, step in enumerate(case.get("steps") or []):
+        if "trip" in step:
+            r = await client.post(f"{BASE}/api/trips",
+                                  json={"title": step.get("title") or step["trip"]})
+            r.raise_for_status()
+            trips[step["trip"]] = r.json()["trip_id"]
+        elif "say" in step:
+            _, last_final, err = await chat_stream(client, trips[step.get("in")], step["say"], [])
+            if err:
+                out.append(f"步骤 {i}：对话报错 {err}")
+                ok = False
+        elif "context" in step:
+            r = await client.get(f"{BASE}/api/debug/context",
+                                 params={"trip_id": trips[step["context"]]})
+            r.raise_for_status()
+            blob = json.dumps(r.json(), ensure_ascii=False)
+            for frag in step.get("contains") or []:
+                if frag not in blob:
+                    out.append(f"步骤 {i}：行程 {step['context']} 的上下文里没有「{frag}」")
+                    ok = False
+            if step.get("contains_any") and not any(f in blob for f in step["contains_any"]):
+                out.append(f"步骤 {i}：行程 {step['context']} 的上下文里没有任何一个「"
+                           + "」「".join(step["contains_any"]) + "」")
+                ok = False
+            for frag in step.get("not_contains") or []:
+                if frag in blob:
+                    out.append(f"步骤 {i}：行程 {step['context']} 的上下文里不该有「{frag}」")
+                    ok = False
+        elif "review" in step:
+            r = await client.post(f"{BASE}/api/debug/review",
+                                  params={"trip_id": trips[step["review"]]})
+            r.raise_for_status()
+        elif "reply_contains" in step:
+            for frag in step["reply_contains"]:
+                if frag not in last_final:
+                    out.append(f"步骤 {i}：回复里没有「{frag}」")
+                    ok = False
+    for line in out:
+        print("   ", line)
+    return ok
 
 
 def check_case(case: dict, dispatch: list[str], final: str, risks: list[dict], out: list[str]) -> bool:
@@ -374,7 +438,7 @@ async def main():
             continue
         # 跑体检类和从零规划类；纯对话类（case-06）仍走 --cases 显式指定
         if (c.get("kind", "").startswith("audit") or c.get("kind") == "plan_from_scratch"
-                or c.get("kind") == "conversation"):
+                or c.get("kind") == "conversation" or c.get("kind") == "memory"):
             cases.append(c)
     if args.list:
         return
@@ -393,6 +457,8 @@ async def main():
                         ok = await run_plan_case(client, case, today)
                     elif case.get("kind") == "conversation":
                         ok = await run_conversation_case(client, case, today)
+                    elif case.get("kind") == "memory":
+                        ok = await run_memory_case(client, case, today)
                     else:
                         ok = await run_case(client, case, today)
                 except Exception as e:
