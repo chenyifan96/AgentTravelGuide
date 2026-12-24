@@ -321,6 +321,42 @@ async def _shift_version_dates(repo, version: dict, new_start_iso: str,
             "date_start": new_dates[0].isoformat(), "date_end": new_dates[-1].isoformat()}
 
 
+# ---------------------------------------------------------------- 出发前待办
+class TodoToggle(BaseModel):
+    key: str
+    done: bool
+
+
+@router.get("/trips/{trip_id}/todos")
+async def trip_todos(trip_id: str):
+    """出发前待办清单：从当前版本的体检数据确定性拼装，附已办标记。"""
+    from travel_guard.agents.checker import prep_items
+    repo = runtime.CTX.repo
+    trip = await repo.get_trip(trip_id)
+    if not trip:
+        raise HTTPException(404, "行程不存在")
+    vid = trip.get("current_version_id")
+    if not vid:
+        return {"items": []}
+    version = await repo.get_version(vid)
+    if not version:
+        return {"items": []}
+    items = await prep_items(version, repo)
+    done = await repo.todo_done_keys(trip_id)
+    for it in items:
+        it["done"] = it["key"] in done
+    return {"items": items}
+
+
+@router.post("/trips/{trip_id}/todos/toggle")
+async def toggle_todo(trip_id: str, body: TodoToggle):
+    repo = runtime.CTX.repo
+    if not await repo.get_trip(trip_id):
+        raise HTTPException(404, "行程不存在")
+    await repo.set_todo_done(trip_id, body.key, body.done)
+    return {"key": body.key, "done": body.done}
+
+
 @router.patch("/versions/{version_id}/dates")
 async def shift_version_dates(version_id: str, body: VersionDatesIn):
     """平移版本日期：侧栏上改出发/返程日期，全部天数整体顺延/提前并对齐天数。"""

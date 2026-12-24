@@ -8,6 +8,15 @@ let mapObj = null;
 let sending = false;
 
 const $ = (sel) => document.querySelector(sel);
+/* div 上的点击交互统一补键盘可达：可聚焦、读屏报"按钮"、Enter/空格触发 */
+function clickable(el, fn) {
+  el.tabIndex = 0;
+  el.setAttribute("role", "button");
+  el.addEventListener("click", fn);
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fn(e); }
+  });
+}
 const messagesEl = $("#messages");
 const statusEl = $("#agent-status");
 const inputEl = $("#input");
@@ -61,11 +70,9 @@ async function renderTripSidebar() {
     const item = document.createElement("div");
     item.className = "trip-item" + (t.id === tripId ? " active" : "");
     const dates = t.start_date ? `${t.start_date}${t.end_date ? " ~ " + t.end_date.slice(5) : ""}` : "未定日期";
-    item.innerHTML = `<div class="t-title" title="点击改名">${escapeHtml(t.title)}</div>` +
-      `<div class="t-meta t-dates" title="点击改出发日期（整体平移）">📅 ${dates}</div>`;
-    // 名字：点一下直接改
-    item.querySelector(".t-title").onclick = (e) => {
-      e.stopPropagation();
+    item.innerHTML = `<div class="t-title">${escapeHtml(t.title)}</div>` +
+      `<div class="t-meta t-dates">${dates}</div>`;
+    const renameTrip = () => {
       openModal("重命名规划", "规划名称", t.title, async (title) => {
         if (!title) return;
         await fetch(`/api/trips/${t.id}`, {
@@ -77,11 +84,9 @@ async function renderTripSidebar() {
         await refreshTrip();
       });
     };
-    // 日期：点一下直接改。所有行程都选出发+返程两个日期：
-    // 有行程版本时走版本平移并对齐天数（星期/闭馆结论都重算）；
+    // 日期编辑：有行程版本时走版本平移并对齐天数（星期/闭馆结论都重算）；
     // 还没有版本的只记行程起止日期。
-    item.querySelector(".t-dates").onclick = async (e) => {
-      e.stopPropagation();
+    const editDates = () => {
       openModal("修改出行日期", "出发日期", t.start_date || "", async (d, d2) => {
         if (!d) return;
         let start = d, end = d2 || "";
@@ -105,16 +110,19 @@ async function renderTripSidebar() {
     };
     const ren = document.createElement("button");
     ren.className = "t-del";
-    ren.textContent = "✎";
+    ren.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
     ren.title = "重命名";
-    ren.onclick = async (e) => {
-      e.stopPropagation();
-      item.querySelector(".t-title").click();
-    };
+    ren.onclick = (e) => { e.stopPropagation(); renameTrip(); };
     item.appendChild(ren);
+    const dt = document.createElement("button");
+    dt.className = "t-del";
+    dt.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>';
+    dt.title = "修改出行日期";
+    dt.onclick = (e) => { e.stopPropagation(); editDates(); };
+    item.appendChild(dt);
     const del = document.createElement("button");
     del.className = "t-del";
-    del.textContent = "✕";
+    del.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
     del.title = "删除该规划";
     del.onclick = async (e) => {
       e.stopPropagation();
@@ -132,7 +140,7 @@ async function renderTripSidebar() {
       await renderTripSidebar();
     };
     item.appendChild(del);
-    item.onclick = () => enterTrip(t.id);
+    clickable(item, () => enterTrip(t.id));
     el.appendChild(item);
   }
   return trips;
@@ -159,14 +167,18 @@ function openModal(title, placeholder, value, cb, type, second) {
     input.after(wrap);
   }
   modalCallback = cb;
+  modalReturnFocus = document.activeElement;
   $("#modal").classList.remove("hidden");
   input.focus();
 }
+let modalReturnFocus = null;
 function closeModal() {
   $("#modal").classList.add("hidden");
   modalCallback = null;
   const extra = $("#modal-extra");
   if (extra) extra.remove();
+  if (modalReturnFocus?.focus) modalReturnFocus.focus();
+  modalReturnFocus = null;
 }
 
 async function createTrip(greet, title) {
@@ -222,7 +234,14 @@ async function loadHistory() {
       maybeQr(body);
     }
   }
-  if ((msgs || []).length) messagesEl.scrollTop = messagesEl.scrollHeight;
+  if ((msgs || []).length) {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  } else {
+    const hint = document.createElement("div");
+    hint.className = "empty-hint";
+    hint.textContent = "把行程发给我，或直接问出发前要准备什么。";
+    messagesEl.appendChild(hint);
+  }
 }
 
 let amapReady = false;          // 高德脚本加载完成（之前没等 onload 就画图，window.AMap 还不存在）
@@ -247,7 +266,7 @@ function loadAmapScript() {
 }
 function mapFallbackHint() {
   $("#map-fallback").classList.remove("hidden");
-  return '<div style="padding:16px;color:#8a8f99">地图加载失败，用示意模式展示。</div>';
+  return '<div style="padding:16px;color:var(--muted)">地图加载失败，用示意模式展示。</div>';
 }
 
 // ---------- 聊天 ----------
@@ -267,6 +286,7 @@ function maybeQr(text) {
   const img = document.createElement("img");
   img.className = "qr";
   img.src = `/api/qr?text=${encodeURIComponent(m[0])}`;
+  img.alt = "专属地图链接的二维码，手机高德 App 扫码打开";
   img.title = "手机高德 App 扫码打开";
   messagesEl.appendChild(img);
   messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -282,6 +302,7 @@ fileInput.addEventListener("change", async () => {
       pendingImages.push(image_id);
       const img = document.createElement("img");
       img.src = URL.createObjectURL(file);
+      img.alt = "";
       $("#previews").appendChild(img);
     } else {
       addBubble("bot", "图片上传失败，请换个文件试试。");
@@ -308,9 +329,23 @@ $("#modal-ok").addEventListener("click", () => {
   if (cb) cb(v, v2);
 });
 $("#modal-cancel").addEventListener("click", closeModal);
-$("#modal-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { e.preventDefault(); $("#modal-ok").click(); }
-  if (e.key === "Escape") closeModal();
+// 弹窗级键盘与焦点：Escape 关闭；输入框 Enter 提交；Tab 圈定在弹窗内；点遮罩关闭
+$("#modal").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
+  if (e.key === "Enter" && e.target.tagName === "INPUT") {
+    e.preventDefault();
+    $("#modal-ok").click();
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const items = [...$("#modal").querySelectorAll("input, button")].filter((el) => el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+$("#modal").addEventListener("mousedown", (e) => {
+  if (e.target.id === "modal") closeModal();
 });
 
 async function send(forcedText) {
@@ -355,9 +390,9 @@ async function send(forcedText) {
           startElapsed();   // 新动作开始：等待计时归零（和后端的分动作计时一致）
         }
         if (ev.event === "agent_start") {
-          setStatus(`🔧 ${agentName(ev.agent)}工作中……`);
+          setStatus(`${agentName(ev.agent)}工作中……`);
         } else if (ev.event === "agent_progress") {
-          setStatus(`🔧 ${agentName(ev.agent)}：${ev.message || ""}`);
+          setStatus(`${agentName(ev.agent)}：${ev.message || ""}`);
         } else if (ev.event === "agent_end") {
           setStatus("");
         } else if (ev.event === "audit_progress") {
@@ -365,7 +400,7 @@ async function send(forcedText) {
           await refreshTrip();
         } else if (ev.event === "version") {
           // planner 每产出一个方案就推送一次：刷新行程栏页签与时间线
-          statusEl.textContent = `✅ 新方案已就绪：${ev.label}${ev.state ? "（" + ev.state + "）" : ""}`;
+          statusEl.textContent = `新方案已就绪：${ev.label}${ev.state ? "（" + ev.state + "）" : ""}`;
           await refreshTrip();
         } else if (ev.event === "message") {
           statusEl.classList.add("hidden");
@@ -383,7 +418,7 @@ async function send(forcedText) {
       }
     }
   } catch (e) {
-    addBubble("bot", `连接中断：${e.message}`);
+    addBubble("bot", "连接中断了。你发的内容还在上面，检查网络后直接重新发送即可。");
   } finally {
     stopStatus();
     sendBtn.disabled = false;
@@ -443,6 +478,7 @@ async function refreshTrip() {
   renderVersions(data);
   renderTimeline(data);
   renderRisks(data);
+  renderTodos();
   exportBtn.classList.toggle("hidden", !data.current);
 }
 
@@ -475,7 +511,9 @@ function renderVersions(data) {
 const KIND_CN = { attraction: "景点", meal: "用餐", hotel: "住宿", station: "车站", airport: "机场", other: "" };
 const WEEK_CN = "一二三四五六日";
 const LEVEL_CN = { high: "高", medium: "中", low: "低" };
-const STATUS_CN = { verified: "已核实", unverified: "未核实", unavailable_now: "暂不可查" };
+/* 核实状态全量映射：rule = 代码按已核实数据算出的确定结论（如闭馆）；未知状态中性兜底 */
+const STATUS_CN = { verified: "已核实", unverified: "未核实", unavailable_now: "暂不可查", rule: "已核实（规则）" };
+const RING_CN = { verified: "", rule: "", unverified: "（未核实）", unavailable_now: "（暂不可查）" };
 
 const KIND_SHORT = {
   closed_day: "闭馆", outside_hours: "时段外", last_entry: "停止检票", booking_missing: "预约",
@@ -486,28 +524,42 @@ const KIND_SHORT = {
 const DAY_LEVEL_KINDS = new Set(["weather", "over_packed", "meal_missing", "backtrack", "transfer_risk"]);
 
 function weatherIcon(w) {
-  if (w.includes("雪")) return "🌨️";
-  if (w.includes("雨")) return "🌧️";
-  if (w.includes("雷")) return "⛈️";
-  if (w.includes("阴")) return "☁️";
-  if (w.includes("多云")) return "⛅";
-  if (w.includes("晴")) return "☀️";
-  return "🌤️";
+  /* 天气线性图标（一套 14px/1.5 描边，跟随文字色），替代 emoji */
+  const wrap = (inner) =>
+    `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted)">${inner}</svg>`;
+  if (w.includes("雪")) return wrap('<path d="M12 2v20"/><path d="m4.93 4.93 14.14 14.14"/><path d="M2 12h20"/><path d="m19.07 4.93-14.14 14.14"/>');
+  if (w.includes("雷")) return wrap('<path d="M6 16.3A2 2 0 0 1 4 14.3a4 4 0 0 1 .7-7.9A5.5 5.5 0 0 1 15.5 5.6 4.5 4.5 0 0 1 19.5 12h-1"/><path d="M13 12l-3 5h4l-3 5"/>');
+  if (w.includes("雨")) return wrap('<path d="M4 14.899A2 2 0 0 1 2 12.9a4 4 0 0 1 .7-7.9A5.5 5.5 0 0 1 15.5 5.6 4.5 4.5 0 0 1 19.5 12H4"/><path d="M8 19v2"/><path d="M12 17v2"/><path d="M16 19v2"/>');
+  if (w.includes("阴") || w.includes("多云")) return wrap('<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>');
+  if (w.includes("晴")) return wrap('<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>');
+  return wrap('<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>');
 }
 
 function riskBadge(r) {
-  /* 风险小徽章：颜色按等级，悬停看详情 */
+  /* 风险小徽章：等级色点 + 类别文字，点击定位右栏风险详情（不悬停专有） */
   const color = { high: "var(--high)", medium: "var(--mid)", low: "var(--low)" }[r.level] || "var(--muted)";
   const st = (r.status || {}).state;
-  const ring = st === "verified" ? "" : (st === "unverified" ? "（未核实）" : "（暂不可查）");
-  const span = document.createElement("span");
-  span.className = "risk-badge";
-  span.style.borderColor = color;
-  span.style.color = color;
-  span.textContent = `${r.level === "high" ? "🔴" : r.level === "medium" ? "🟡" : "🔵"} ${KIND_SHORT[r.kind] || r.kind}${ring}`;
-  span.title = `${r.title}\n${r.detail || ""}${r.suggestion ? "\n建议：" + r.suggestion : ""}`;
-  return span;
+  const ring = RING_CN[st] ?? "（待确认）";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "risk-badge";
+  btn.style.color = color;
+  btn.dataset.riskId = "";
+  btn.innerHTML = `<i class="lv-dot" aria-hidden="true"></i>${KIND_SHORT[r.kind] || r.kind}${ring}`;
+  btn.title = `${r.title}${r.detail ? "\n" + r.detail : ""}${r.suggestion ? "\n建议：" + r.suggestion : ""}`;
+  btn.setAttribute("aria-label", `${KIND_SHORT[r.kind] || r.kind}${ring}：${r.title}，点击查看详情`);
+  return btn;
 }
+/* 点时间线徽章 → 风险面板滚到对应条目并闪烁（事件委托，时间线重建不丢） */
+document.addEventListener("click", (e) => {
+  const badge = e.target.closest?.(".risk-badge");
+  if (!badge || !badge.dataset.riskId) return;
+  const card = document.querySelector(`[data-risk-id="${badge.dataset.riskId}"]`);
+  if (!card) return;
+  card.scrollIntoView({ block: "center", behavior: "smooth" });
+  card.classList.remove("flash");
+  requestAnimationFrame(() => card.classList.add("flash"));
+});
 
 function renderTimeline(data) {
   const timelineEl = $("#timeline");
@@ -516,7 +568,7 @@ function renderTimeline(data) {
     timelineEl.innerHTML = '<p class="muted">发一份行程（文字或截图）开始体检。</p>';
     return;
   }
-  const risks = (data.risks || []).map((r) => r.risk);
+  const risks = (data.risks || []).map((r) => ({ ...r.risk, _db_id: r.id }));
 
   // 风险归类：跟景点的挂景点，跟日期的挂日期
   const byStop = {}, byDay = {};
@@ -592,13 +644,14 @@ function renderRisks(data) {
     else (groups[r.level] || groups.unknown).push(r);
   }
   el.innerHTML = "";
-  const titles = { high: "🔴 高风险", medium: "🟡 中风险", low: "🟢 低风险", unknown: "⚪ 未核实 / 暂不可查" };
+  const titles = { high: "高风险", medium: "中风险", low: "低风险", unknown: "未核实 / 暂不可查" };
+  const dotColor = { high: "var(--high)", medium: "var(--mid)", low: "var(--low)", unknown: "var(--muted)" };
   for (const key of [...order, "unknown"]) {
     const list = groups[key];
     if (!list.length) continue;
     const h = document.createElement("div");
     h.className = "risk-group-title";
-    h.textContent = `${titles[key]}（${list.length}）`;
+    h.innerHTML = `<span class="lv-dot big" style="background:${dotColor[key]}"></span>${titles[key]}（${list.length}）`;
     el.appendChild(h);
     for (const r of list) renderRisk(el, r, key === "unknown" ? r.level || "low" : key);
   }
@@ -607,21 +660,77 @@ function renderRisks(data) {
 function renderRisk(el, r, level) {
   const div = document.createElement("div");
   div.className = `risk ${level}`;
+  if (r.db_id) div.dataset.riskId = r.db_id;   // 时间线徽章点击定位到这里
   const st = (r.status || {}).state;
   const stTag = STATUS_CN[st] ? `<span class="badge">${STATUS_CN[st]}</span>` : "";
-  const when = r.date ? `${r.date} ` : "";
+  // 分组标题已带等级，标题里不再重复完整长日期——只留 月.日
+  const short = r.date ? r.date.slice(5) : "";
+  const body = r.date && r.title.startsWith(r.date) ? r.title.slice(r.date.length).trim() : r.title;
   div.innerHTML =
-    `<div class="risk-title">${stTag}${escapeHtml(when + r.title)}</div>` +
+    `<div class="risk-title">${stTag}${escapeHtml((short ? short + " " : "") + body)}</div>` +
     `<div class="risk-detail">${escapeHtml(r.detail || "")}</div>` +
     (r.suggestion ? `<div class="risk-suggestion">建议：${escapeHtml(r.suggestion)}</div>` : "");
   const src = (r.sources || [])[0];
   if (src && src.quoted) {
     const s = document.createElement("div");
     s.className = "risk-source muted small";
-    s.textContent = `来源：${src.title || src.kind}（"${(src.quoted || "").slice(0, 60)}"）`;
+    s.textContent = `来源：${src.title || src.kind}（“${(src.quoted || "").slice(0, 60)}”）`;
     div.appendChild(s);
   }
   el.appendChild(div);
+}
+
+// ---------- 出发前待办（行程下方常驻面板，数据来自体检证据与风险） ----------
+async function renderTodos() {
+  const el = $("#todos");
+  if (!tripId) { el.classList.add("hidden"); return; }
+  const res = await fetch(`/api/trips/${tripId}/todos`).catch(() => null);
+  if (!res || !res.ok) { el.classList.add("hidden"); return; }
+  const { items } = await res.json();
+  if (!items.length) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  el.innerHTML = "";
+  const h = document.createElement("div");
+  h.className = "todos-h";
+  const doing = items.filter((x) => x.kind === "booking").length;
+  const doneN = items.filter((x) => x.kind === "booking" && x.done).length;
+  h.textContent = `出发前待办（${doneN}/${doing} 已办）`;
+  el.appendChild(h);
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = "todo-item" + (it.done ? " done" : "");
+    if (it.kind === "advisory") {
+      row.innerHTML = `<span class="todo-note">${escapeHtml(it.name)}——${escapeHtml(it.channel)}</span>`;
+      el.appendChild(row);
+      continue;
+    }
+    const box = document.createElement("button");
+    box.type = "button";
+    box.className = "todo-check";
+    box.setAttribute("aria-label", `${it.name} 已办`);
+    box.title = it.done ? "点一下恢复为待办" : "办好了，点一下销项";
+    box.innerHTML = it.done
+      ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>'
+      : "";
+    box.onclick = async () => {
+      box.disabled = true;
+      await fetch(`/api/trips/${tripId}/todos/toggle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: it.key, done: !it.done }),
+      });
+      await renderTodos();
+    };
+    const body = document.createElement("div");
+    body.className = "todo-body";
+    const when = it.date ? `${it.date.slice(5)} 用` : "";
+    const ahead = it.advance ? `，建议提前 ${it.advance} 天` : "";
+    body.innerHTML = `<b>${escapeHtml(it.name)}</b>${when ? `<span class="todo-when">${escapeHtml(when)}</span>` : ""}` +
+      `<small>${escapeHtml(it.channel)}${escapeHtml(ahead)}${it.done ? "" : it.todo ? " · 待办理" : " · 请核对"}</small>`;
+    row.appendChild(box);
+    row.appendChild(body);
+    el.appendChild(row);
+  }
 }
 
 function escapeHtml(s) {
@@ -640,7 +749,7 @@ function renderMap(itinerary) {
   const day = days[Math.min(mapDayIndex, Math.max(0, days.length - 1))];
   const stops = (day?.stops || []).filter((s) => s.location);
   if (!stops.length) {
-    el.innerHTML = '<div style="padding:16px;color:#8a8f99">这一天没有带坐标的地点。</div>';
+    el.innerHTML = '<div style="padding:16px;color:var(--muted)">这一天没有带坐标的地点。</div>';
     return;
   }
   if (!config.has_map) {
@@ -649,7 +758,7 @@ function renderMap(itinerary) {
   }
   if (!amapReady) {
     // 脚本还在加载：先给可见提示，onload 后会自动补画
-    el.innerHTML = `<div style="padding:16px;color:#8a8f99">${amapFailed ? "地图加载失败" : "地图加载中……"}</div>`;
+    el.innerHTML = `<div style="padding:16px;color:var(--muted)">${amapFailed ? "地图加载失败" : "地图加载中……"}</div>`;
     if (amapFailed) el.innerHTML = svgRoute(stops);
     return;
   }
@@ -664,7 +773,8 @@ function renderMap(itinerary) {
         label: { content: `${i + 1}. ${stops[i].name}`, direction: "top" },
       }));
     });
-    mapObj.add(new AMap.Polyline({ path: pts, strokeColor: "#1a73e8", strokeWeight: 4 }));
+    // 高德 canvas 不认 CSS 变量：路线色字面量必须与 --accent 保持同值
+    mapObj.add(new AMap.Polyline({ path: pts, strokeColor: "#e07a2f", strokeWeight: 4 }));
     mapObj.setFitView();
     const info = document.createElement("div");
     info.className = "map-day-info";
@@ -684,12 +794,12 @@ function svgRoute(stops) {
   const sx = (lon) => pad + ((lon - minLon) / (maxLon - minLon || 1)) * (W - 2 * pad);
   const sy = (lat) => H - pad - ((lat - minLat) / (maxLat - minLat || 1)) * (H - 2 * pad);
   const dots = pts.map((p, i) =>
-    `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="6" fill="#1a73e8"/>` +
+    `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="6" fill="var(--accent)"/>` +
     `<text x="${sx(p[0]) + 9}" y="${sy(p[1]) + 4}" font-size="11">${i + 1}.${escapeHtml(stops[i].name.slice(0, 8))}</text>`);
   const line = pts.length > 1
-    ? `<polyline points="${pts.map((p) => `${sx(p[0])},${sy(p[1])}`).join(" ")}" fill="none" stroke="#1a73e8" stroke-width="2"/>` : "";
+    ? `<polyline points="${pts.map((p) => `${sx(p[0])},${sy(p[1])}`).join(" ")}" fill="none" stroke="var(--accent)" stroke-width="2"/>` : "";
   $("#map-fallback").classList.remove("hidden");
-  return `<svg viewBox="0 0 ${W} ${H}"><rect width="${W}" height="${H}" fill="#eef2f6"/>${line}${dots.join("")}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}"><rect width="${W}" height="${H}" fill="#efe9dd"/>${line}${dots.join("")}</svg>`;
 }
 
 init();

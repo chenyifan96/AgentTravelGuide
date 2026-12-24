@@ -97,6 +97,12 @@ CREATE TABLE IF NOT EXISTS weather_days (
     created_at TEXT NOT NULL,
     PRIMARY KEY (version_id, date)
 );
+CREATE TABLE IF NOT EXISTS todo_done (
+    trip_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    done_at TEXT NOT NULL,
+    PRIMARY KEY (trip_id, item_key)
+);
 CREATE TABLE IF NOT EXISTS rechecks (
     id TEXT PRIMARY KEY,
     trip_id TEXT NOT NULL,
@@ -282,6 +288,24 @@ class Repo:
                 " VALUES (?, ?, ?, ?, 0, ?)",
                 (short_id("risk"), version_id, found_by,
                  json.dumps(r, ensure_ascii=False), now()))
+        await self._db.commit()
+
+    # ------------------------------------------------------------ 出发前待办
+    async def todo_done_keys(self, trip_id: str) -> set[str]:
+        """该行程已标记办完的待办 key 集合（key 用 poi/名称+类型，重排不丢）。"""
+        cur = await self._db.execute(
+            "SELECT item_key FROM todo_done WHERE trip_id = ?", (trip_id,))
+        return {r["item_key"] for r in await cur.fetchall()}
+
+    async def set_todo_done(self, trip_id: str, item_key: str, done: bool) -> None:
+        if done:
+            await self._db.execute(
+                "INSERT OR REPLACE INTO todo_done (trip_id, item_key, done_at) VALUES (?, ?, ?)",
+                (trip_id, item_key, now()))
+        else:
+            await self._db.execute(
+                "DELETE FROM todo_done WHERE trip_id = ? AND item_key = ?",
+                (trip_id, item_key))
         await self._db.commit()
 
     async def update_version_label(self, version_id: str, label: str) -> None:

@@ -38,12 +38,13 @@ log = logging.getLogger(__name__)
 
 # ================================================================ 单点问答（第一版已有）
 
-async def _prep_list(version: dict, repo) -> str:
-    """出发前待办清单：纯代码从已存的体检数据拼装（确定性环节，不重跑核查）。
+async def prep_items(version: dict, repo) -> list[dict]:
+    """出发前待办的结构化清单（确定性环节，不重跑核查）。
 
     数据来源：
     - 证据卡的 booking_required / booking_channel / booking_advance_days（体检时联网核实过的预约要求）；
     - 风险表里未解决的 booking_missing（体检发现、尚未确认办理的）。
+    key 用 poi_id（缺失退回名称）+ 类型，重排行程/复检后仍能对上"已办"标记。
     排序：需要办理的在前，同组内按日期从近到远。
     """
     version_id = version["id"]
@@ -66,20 +67,48 @@ async def _prep_list(version: dict, repo) -> str:
             if (s.get("kind") or "attraction") == "attraction" and not card:
                 unverified.append(s.get("name") or "")
             if card.get("booking_required"):
+                key = f"{s.get('poi_id') or s.get('name') or s.get('stop_id')}:booking"
                 items.append({
+                    "key": key,
+                    "kind": "booking",
                     "date": d.get("date") or "",
                     "name": s.get("name") or "",
                     "channel": card.get("booking_channel") or "官方渠道（体检未查到具体入口）",
                     "advance": card.get("booking_advance_days"),
                     "todo": s.get("stop_id") in pending,
                 })
-    # 需要办理的在前；同组内日期近的在前
-    items.sort(key=lambda x: (not x["todo"], x["date"]))
+    # 未核实的地点：合并成一条提示（不算待办动作）
+    if unverified:
+        uniq = list(dict.fromkeys(u for u in unverified if u))
+        items.append({
+            "key": "unverified:places", "kind": "advisory", "date": "",
+            "name": "未核实的地点：" + "、".join(uniq[:6]),
+            "channel": "没有开放/预约数据，多半是新换进来的点，可让我补查",
+            "advance": None, "todo": False,
+        })
+    # 天气复核：可查窗口有限，出发前再看一次
+    wx_days = [r["risk"].get("date") for r in risks if (r.get("risk") or {}).get("kind") == "weather"]
+    if wx_days:
+        items.append({
+            "key": "weather:recheck", "kind": "advisory", "date": "",
+            "name": f"出发前 3 天复核天气（{len(wx_days)} 天暂不可查）",
+            "channel": "让我复检一次，只报变化", "advance": None, "todo": False,
+        })
+    # 需要办理的在前；同组内日期近的在前，纯提示放最后
+    items.sort(key=lambda x: (x["kind"] == "advisory", not x["todo"], x["date"]))
+    return items
+
+
+async def _prep_list(version: dict, repo) -> str:
+    """出发前待办清单：结构化 items 排版成对话文本（面板接口共用 prep_items）。"""
+    items = await prep_items(version, repo)
+    bookings = [x for x in items if x["kind"] == "booking"]
+    advisories = [x for x in items if x["kind"] == "advisory"]
 
     lines: list[str] = []
-    if items:
+    if bookings:
         lines.append("**预约/购票待办**（已核实的渠道，办理完成后告诉我即可从清单销项）：")
-        for i, x in enumerate(items, 1):
+        for i, x in enumerate(bookings, 1):
             when = f"（{x['date']} 用）" if x["date"] else ""
             ahead = f"，建议提前 {x['advance']} 天" if x.get("advance") else ""
             mark = "待办理" if x["todo"] else "已核实要求，请核对你是否已办"
@@ -87,17 +116,8 @@ async def _prep_list(version: dict, repo) -> str:
     else:
         lines.append("**预约/购票待办**：体检没有发现需要预约或购票的地点（不等于一定不用预约——"
                      "体检未联网核实的地点不在此列，需要的话让我重新体检一次）。")
-    if unverified:
-        uniq = list(dict.fromkeys(u for u in unverified if u))
-        lines.append("**未核实的地点**（没有开放/预约数据，多半是新换进来的点）："
-                     + "、".join(uniq[:6])
-                     + "。需要的话让我重新体检，会只补查这些。")
-
-    # 天气类：可查窗口有限，出发前再复检
-    wx_days = [r["risk"].get("date") for r in risks if (r.get("risk") or {}).get("kind") == "weather"]
-    if wx_days:
-        lines.append(f"**天气复核**：出行日期中有 {len(wx_days)} 天的天气暂不可查"
-                     "（高德只提供未来 4 天预报）。建议出发前 3 天让我复检一次，只报变化。")
+    for x in advisories:
+        lines.append(f"**{x['name']}**：{x['channel']}。")
     lines.append("**通用建议**：证件/充电器/常用药按习惯准备；行程栏当前版本就是最新方案，有改动随时说。")
     return "\n".join(lines)
 
