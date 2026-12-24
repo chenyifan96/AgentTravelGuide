@@ -47,7 +47,7 @@ function stopStatus() {
 async function init() {
   config = await fetch("/api/config").then((r) => r.json());
   $("#map-status").textContent = config.has_map ? "地图已启用" : "未配置地图 Key";
-  if (config.has_map) loadAmapScript();
+  if (config.has_map) loadMapLib();
 
   // 恢复最近用的行程；不在列表里就取最近创建的；一个都没有才新建
   const trips = await fetch("/api/trips").then((r) => r.json());
@@ -234,6 +234,15 @@ async function loadHistory() {
       maybeQr(body);
     }
   }
+  // 上一条是提问但还没有回复：流程要么仍在服务器端处理（完成会自动保存），
+  // 要么当时连接被中断——两种情况都给出明确的恢复引导
+  if ((msgs || []).length && msgs[msgs.length - 1].role === "user") {
+    const hint = document.createElement("div");
+    hint.className = "bubble bot";
+    hint.textContent = "你上一条的回复还在生成中（或当时连接被中断）。服务器处理完成后会自动保存——"
+      + "稍等片刻刷新页面即可看到结果；等不及也可以把刚才的问题重新发一次。";
+    messagesEl.appendChild(hint);
+  }
   if ((msgs || []).length) {
     messagesEl.scrollTop = messagesEl.scrollHeight;
   } else {
@@ -244,11 +253,51 @@ async function loadHistory() {
   }
 }
 
-let amapReady = false;          // 高德脚本加载完成（之前没等 onload 就画图，window.AMap 还不存在）
+let amapReady = false;          // 地图脚本加载完成（之前没等 onload 就画图，地图对象还不存在）
 let amapFailed = false;
+let baiduReady = false;         // 百度 JS API GL 就绪标志
+let baiduMapObj = null;
 let lastItinerary = null;       // 地图脚本加载完之前收到的行程，加载后补画
 
-function loadAmapScript() {
+// 存的是 GCJ-02，百度底图用 BD-09，显示前转换
+function gcj02ToBd09(lng, lat) {
+  const xpi = Math.PI * 3000.0 / 180.0;
+  const x = lng + 0.0065, y = lat + 0.006;
+  const z = Math.sqrt(x * x + y * y) + 0.00002 * Math.sin(xpi * x);
+  const theta = Math.atan2(y, x) + 0.000003 * Math.cos(xpi * x);
+  return [z * Math.cos(theta) + 0.000065, z * Math.sin(theta) + 0.000006];
+}
+
+function loadMapLib() {
+  if (config.map_provider === "baidu") {
+    $("#map-status").textContent = "地图加载中（百度）";
+    // 百度加载器用 callback 参数做异步加载：库就绪后回调（不走不可靠的 document.write）
+    window.__onBaiduMapReady = () => {
+      baiduReady = true;
+      $("#map-status").textContent = "地图已启用（百度）";
+      if (lastItinerary) renderMap(lastItinerary);
+    };
+    const s = document.createElement("script");
+    s.src = `https://api.map.baidu.com/api?type=webgl&v=1.0&ak=${config.map_key}&callback=__onBaiduMapReady`;
+    s.onerror = () => {
+      amapFailed = true;
+      $("#map-status").textContent = "地图脚本加载失败（已退回路线示意图）";
+      if (lastItinerary) renderMap(lastItinerary);
+    };
+    // 兜底：回调没触发但库其实已就绪时也完成初始化；20 秒仍未就绪则降级
+    const wait = (n) => {
+      if (baiduReady) return;
+      // 加载器脚本一执行就会先放一个空 BMapGL 对象，不能只判存在；要等 Map 构造器真正可用
+      if (window.BMapGL && typeof BMapGL.Map === "function") { window.__onBaiduMapReady(); return; }
+      if (n < 40) { setTimeout(() => wait(n + 1), 500); return; }
+      amapFailed = true;
+      $("#map-status").textContent = "地图脚本加载失败（已退回路线示意图）";
+      if (lastItinerary) renderMap(lastItinerary);
+    };
+    setTimeout(() => wait(0), 500);
+    document.head.appendChild(s);
+    return;
+  }
   window._AMapSecurityConfig = { securityJsCode: config.map_secret };
   const s = document.createElement("script");
   s.src = `https://webapi.amap.com/maps?v=2.0&key=${config.map_key}`;
@@ -294,6 +343,11 @@ function maybeQr(text) {
 
 fileInput.addEventListener("change", async () => {
   for (const file of fileInput.files) {
+    // 网关对单个请求有 16 MiB 上限，超出前先在这里说清楚（平台不同上限可能不同）
+    if (file.size > 15 * 1024 * 1024) {
+      addBubble("bot", `「${file.name}」超过 15 MB，传不上来。请压缩、截图或换一张小一点的再发。`);
+      continue;
+    }
     const form = new FormData();
     form.append("file", file);
     const res = await fetch("/api/images", { method: "POST", body: form });
@@ -741,46 +795,97 @@ function escapeHtml(s) {
 
 // ---------- 地图 ----------
 let mapDayIndex = 0;           // 地图当前显示第几天（时间线上点日期标题可切换）
+let mapBroken = false;         // 高德地图实例出过错：之后改用示意图
+
+/* 地图上的提示一律做成覆盖层：高德地图创建后容器里是它的 DOM，
+   用 innerHTML 替换容器会把地图一起清掉（再切回有地点的日期就是空白）。 */
+function showMapMsg(text) {
+  let m = $("#map-msg");
+  if (!m) {
+    m = document.createElement("div");
+    m.id = "map-msg";
+    $("#map").appendChild(m);
+  }
+  m.className = "map-msg";
+  m.textContent = text;
+}
 
 function renderMap(itinerary) {
   lastItinerary = itinerary;
   const el = $("#map");
+  // 信息条先清后加：体检中行程栏高频刷新，不清会一层层叠在地图上
+  el.querySelectorAll(".map-day-info, #map-msg").forEach((n) => n.remove());
   const days = itinerary.days || [];
   const day = days[Math.min(mapDayIndex, Math.max(0, days.length - 1))];
   const stops = (day?.stops || []).filter((s) => s.location);
   if (!stops.length) {
-    el.innerHTML = '<div style="padding:16px;color:var(--muted)">这一天没有带坐标的地点。</div>';
+    // 没有可画的地点：已建好的地图只清标记、保住地图本体
+    if (mapObj) mapObj.clearMap();
+    else el.replaceChildren();
+    showMapMsg("这一天还没有带坐标的地点。");
     return;
   }
-  if (!config.has_map) {
-    el.innerHTML = svgRoute(stops);
-    return;
-  }
-  if (!amapReady) {
+  const mapReady = config.map_provider === "baidu" ? baiduReady : amapReady;
+  if (config.has_map && !mapReady) {
     // 脚本还在加载：先给可见提示，onload 后会自动补画
-    el.innerHTML = `<div style="padding:16px;color:var(--muted)">${amapFailed ? "地图加载失败" : "地图加载中……"}</div>`;
-    if (amapFailed) el.innerHTML = svgRoute(stops);
+    el.replaceChildren();
+    showMapMsg("地图加载中……");
+    return;
+  }
+  if (!config.has_map || amapFailed || mapBroken) {
+    el.innerHTML = svgRoute(stops);
     return;
   }
   mapDayIndex = days.indexOf(day);
   try {
     const pts = stops.map((s) => s.location.split(",").map(Number));
-    if (!mapObj) mapObj = new AMap.Map("map", { zoom: 11, scrollWheel: false });   // 滚轮留给页面滚动
-    mapObj.clearMap();
-    pts.forEach((p, i) => {
-      mapObj.add(new AMap.Marker({
-        position: p,
-        label: { content: `${i + 1}. ${stops[i].name}`, direction: "top" },
-      }));
-    });
-    // 高德 canvas 不认 CSS 变量：路线色字面量必须与 --accent 保持同值
-    mapObj.add(new AMap.Polyline({ path: pts, strokeColor: "#e07a2f", strokeWeight: 4 }));
-    mapObj.setFitView();
+    if (config.map_provider === "baidu") {
+      // 百度底图：坐标先转 BD-09，首次创建前清掉占位内容
+      const bd = pts.map(([lng, lat]) => gcj02ToBd09(lng, lat));
+      if (!baiduMapObj) {
+        el.replaceChildren();
+        baiduMapObj = new BMapGL.Map("map");
+      }
+      baiduMapObj.clearOverlays();
+      pts.forEach((p, i) => {
+        const pt = new BMapGL.Point(bd[i][0], bd[i][1]);
+        const marker = new BMapGL.Marker(pt);
+        const label = new BMapGL.Label(`${i + 1}. ${stops[i].name}`,
+          { position: pt, offset: new BMapGL.Size(10, -16) });
+        label.setStyle({ color: "#2b2620", borderColor: "#b85c1a", fontSize: "12px",
+          backgroundColor: "rgba(255,253,249,.92)", padding: "2px 6px", borderRadius: "4px" });
+        marker.setLabel(label);
+        baiduMapObj.addOverlay(marker);
+      });
+      baiduMapObj.addOverlay(new BMapGL.Polyline(
+        bd.map((p) => new BMapGL.Point(p[0], p[1])),
+        { strokeColor: "#e07a2f", strokeWeight: 4 }));
+      baiduMapObj.setViewport(bd.map((p) => new BMapGL.Point(p[0], p[1])));
+    } else {
+      // 首次创建地图前清掉占位内容（高德不会清空容器，占位文字会一直叠在地图上）
+      if (!mapObj) {
+        el.replaceChildren();
+        mapObj = new AMap.Map("map", { zoom: 11, scrollWheel: false });   // 滚轮留给页面滚动
+      }
+      mapObj.clearMap();
+      pts.forEach((p, i) => {
+        mapObj.add(new AMap.Marker({
+          position: p,
+          label: { content: `${i + 1}. ${stops[i].name}`, direction: "top" },
+        }));
+      });
+      // 高德 canvas 不认 CSS 变量：路线色字面量必须与 --accent 保持同值
+      mapObj.add(new AMap.Polyline({ path: pts, strokeColor: "#e07a2f", strokeWeight: 4 }));
+      mapObj.setFitView();
+    }
     const info = document.createElement("div");
     info.className = "map-day-info";
     info.textContent = `${day.date || ""} ${day.weekday || ""} · ${stops.length} 个地点`;
     el.appendChild(info);
   } catch (e) {
+    // 地图实例出过错就改用示意图，不在坏掉的实例上反复尝试
+    if (config.map_provider === "baidu") { baiduMapObj = null; } else { mapObj = null; }
+    mapBroken = true;
     el.innerHTML = svgRoute(stops);
   }
 }
@@ -798,7 +903,12 @@ function svgRoute(stops) {
     `<text x="${sx(p[0]) + 9}" y="${sy(p[1]) + 4}" font-size="11">${i + 1}.${escapeHtml(stops[i].name.slice(0, 8))}</text>`);
   const line = pts.length > 1
     ? `<polyline points="${pts.map((p) => `${sx(p[0])},${sy(p[1])}`).join(" ")}" fill="none" stroke="var(--accent)" stroke-width="2"/>` : "";
-  $("#map-fallback").classList.remove("hidden");
+  const fb = $("#map-fallback");
+  // 按实际原因提示：有 Key 是脚本加载失败，没 Key 才是未配置
+  fb.textContent = config.has_map
+    ? "（地图脚本加载失败，用示意模式：按坐标画当天点位和顺序）"
+    : "（未配置地图 Key，用示意模式：按坐标画当天点位和顺序）";
+  fb.classList.remove("hidden");
   return `<svg viewBox="0 0 ${W} ${H}"><rect width="${W}" height="${H}" fill="#efe9dd"/>${line}${dots.join("")}</svg>`;
 }
 

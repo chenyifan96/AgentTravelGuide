@@ -176,6 +176,9 @@ img.qr { width: 140px; height: 140px; align-self: flex-start; border-radius: 8px
 
 /* 地图与日期联动 */
 .day-title.on-map { text-decoration: underline dotted; }
+/* 地图上的状态提示（加载中 / 这一天没有地点），盖在地图上不占用布局 */
+.map-msg { position: absolute; inset: 0; z-index: 6; display: flex; align-items: center; justify-content: center;
+  padding: 16px; color: var(--muted); font-size: 13px; text-align: center; pointer-events: none; }
 .map-day-info { position: absolute; left: 8px; bottom: 8px; z-index: 5; background: rgba(255,253,249,.92);
   padding: 2px 8px; border-radius: 6px; font-size: 12px; color: var(--text); pointer-events: none; }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import datetime as dt
 import json
 import logging
@@ -22,10 +23,10 @@ _MAX_SIDE = 2000
 _MAX_IMAGES = 3
 
 
-def _load_image_b64(path: str, max_side: int = _MAX_SIDE) -> tuple[str, str] | None:
-    """读图片文件 -> (base64, mime)。先按最大边长缩小。"""
+def _load_image_b64(data: bytes, max_side: int = _MAX_SIDE) -> tuple[str, str] | None:
+    """图片字节 -> (base64, mime)。先按最大边长缩小。"""
     try:
-        img = Image.open(path)
+        img = Image.open(io.BytesIO(data))
         img.load()
     except Exception:
         return None
@@ -35,7 +36,6 @@ def _load_image_b64(path: str, max_side: int = _MAX_SIDE) -> tuple[str, str] | N
     if max(w, h) > max_side:
         scale = max_side / max(w, h)
         img = img.resize((int(w * scale), int(h * scale)))
-    import io
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode(), "image/png"
@@ -80,9 +80,9 @@ async def make_parser_handler(amap_tools, model):
         image_blocks = []
         for image_id in image_ids[:_MAX_IMAGES]:
             row = await repo.get_image(image_id)
-            if not row:
-                continue
-            loaded = _load_image_b64(row["path"])
+            if not row or not row.get("content"):
+                continue   # 原图超过 24 小时被清理，只剩缩略图
+            loaded = _load_image_b64(row["content"])
             if loaded:
                 b64, mime = loaded
                 image_blocks.append({"type": "image", "base64": b64, "mime_type": mime})
@@ -237,7 +237,8 @@ def _infer_city(output: dict) -> str:
 
 
 async def _align_place(name: str, city: str, amap_tools) -> tuple[str | None, str | None, str | None] | None:
-    """代码侧地点对齐：搜索 -> 取第一个候选的详情。"""
+    """代码侧地点对齐：搜索 -> 取第一个候选的详情。
+    搜索结果自带坐标时（百度 scope=2）直接用，省一次 ID 查询。"""
     search_raw = await amap_tools["poi_search"](name, city)
     try:
         candidates = json.loads(search_raw)
@@ -245,11 +246,15 @@ async def _align_place(name: str, city: str, amap_tools) -> tuple[str | None, st
         return None
     if not isinstance(candidates, list) or not candidates:
         return None
-    detail_raw = await amap_tools["poi_detail"](candidates[0]["poi_id"])
-    try:
-        detail = json.loads(detail_raw)
-    except json.JSONDecodeError:
-        return None
-    if detail.get("poi_id"):
-        return detail["poi_id"], detail.get("location"), detail.get("city")
+    if len(candidates) == 1 or city:
+        c0 = candidates[0]
+        if c0.get("location"):              # 搜索已带坐标：省一次 ID 查询
+            return c0["poi_id"], c0["location"], (city or None)
+        detail_raw = await amap_tools["poi_detail"](c0["poi_id"], name)
+        try:
+            detail = json.loads(detail_raw)
+        except json.JSONDecodeError:
+            return None
+        if detail.get("poi_id"):
+            return detail["poi_id"], detail.get("location"), detail.get("city")
     return None

@@ -46,17 +46,27 @@ class ToolBudgetMiddleware(AgentMiddleware):
         self.plain_model = plain_model
 
     @staticmethod
-    def _used(state: Any) -> int:
+    def _current_turn(state: Any) -> list[Any]:
+        """当前轮的消息范围：最后一条用户消息之后的部分。预算按轮算，不按行程累计——
+        否则一个行程聊过几轮之后入口永远派不动工具（2026-12-24 实测）。"""
         msgs = (state or {}).get("messages") or []
+        start = 0
+        for i, m in enumerate(msgs):
+            if getattr(m, "type", "") == "human":
+                start = i + 1
+        return msgs[start:]
+
+    @classmethod
+    def _used(cls, state: Any) -> int:
+        msgs = cls._current_turn(state)
         return sum(len(m.tool_calls) for m in msgs
                    if isinstance(m, AIMessage))
 
-    @staticmethod
-    def _repeated(state: Any) -> bool:
-        """是否出现过完全相同的（工具名, 参数）调用。"""
+    @classmethod
+    def _repeated(cls, state: Any) -> bool:
+        """本轮是否出现过完全相同的（工具名, 参数）调用。"""
         seen: set = set()
-        msgs = (state or {}).get("messages") or []
-        for m in msgs:
+        for m in cls._current_turn(state):
             if isinstance(m, AIMessage) and m.tool_calls:
                 for t in m.tool_calls:
                     key = (t["name"], str(t.get("args")))

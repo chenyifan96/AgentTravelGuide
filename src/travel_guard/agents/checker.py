@@ -29,7 +29,7 @@ from travel_guard.agents.factory import build_worker, load_prompt, make_model
 from travel_guard.agents.schemas import LookupStatus
 from travel_guard.rules import dates as rdates
 from travel_guard.rules import schedule as rsched
-from travel_guard.rules.hours import validate_hours
+from travel_guard.rules.hours import parse_simple_daily, validate_hours
 from travel_guard.rules.schedule import _unverified_booking
 from travel_guard.rules.weather import weather_status
 
@@ -234,12 +234,21 @@ class AuditRunner:
 
     # ---- 节点 ----
     async def normalize_node(self, state: CheckState) -> dict:
-        """一次便宜模型调用批量解析营业时间原文；解析结果过代码校验。"""
+        """营业时间原文解析：纯每日时段由代码确定性生成（零模型调用）；
+        含星期/闭馆等结构的才走一次便宜模型批量解析，解析结果过代码校验。"""
         stops = state["stops"]
         raws = {s["stop_id"]: s["opentime_raw"] for s in stops if s.get("opentime_raw")}
         cards: dict[str, dict] = {s["stop_id"]: {} for s in stops}
-        if raws:
-            listing = "\n".join(f"[{sid}] {raw}" for sid, raw in raws.items())
+        # 代码预解析：简单时段直接视为每日开放
+        pending: dict[str, str] = {}
+        for sid, raw in raws.items():
+            simple = parse_simple_daily(raw)
+            if simple is not None:
+                cards[sid]["hours"] = simple
+            else:
+                pending[sid] = raw
+        if pending:
+            listing = "\n".join(f"[{sid}] {raw}" for sid, raw in pending.items())
             prompt = load_prompt("normalize")
             try:
                 result = await self.cheap_model.ainvoke([
@@ -264,7 +273,7 @@ class AuditRunner:
                 except Exception as e2:
                     log.warning("营业时间批量解析两次失败：%s", e2)
                     parsed = {"hours": {}}
-            for sid, raw in raws.items():
+            for sid, raw in pending.items():
                 hours_parsed = (parsed.get("hours") or {}).get(sid)
                 seasons, err = validate_hours(hours_parsed or {})
                 if err or not seasons:
@@ -310,6 +319,32 @@ class AuditRunner:
         saved_days: list[dict] = []
         forecasts: dict[str, dict] = {}
         cities = sorted({s.get("city") or "" for s in state["stops"] if s.get("city")})
+        if not cities or cities == [""]:
+            # 城市字段缺失（探索输出漏了城市；百度模式搜索结果也不带城市）：
+            # 从地点地址里提取"XX市"兜底，并把城市回填到行程，之后所有环节不再缺
+            import re as _re_mod
+            addr_cities: dict[str, int] = {}
+            for s in state["stops"]:
+                m = _re_mod.search(r"([一-龥]{2,5}市)", s.get("address") or "")
+                if m:
+                    addr_cities[m.group(1)] = addr_cities.get(m.group(1), 0) + 1
+            if addr_cities:
+                best = max(addr_cities, key=addr_cities.get)
+                cities = [best]
+                for s in state["stops"]:
+                    s["city"] = s.get("city") or best
+                try:
+                    version = await runtime.CTX.repo.get_version(state["version_id"])
+                    if version:
+                        it = version["itinerary"]
+                        for d2 in it.get("days", []):
+                            for s2 in d2.get("stops") or []:
+                                if not s2.get("city"):
+                                    s2["city"] = best
+                        await runtime.CTX.repo.update_version_itinerary(state["version_id"], it)
+                        log.info("[audit] 地点缺城市字段，已按地址回填为 %s", best)
+                except Exception:
+                    log.warning("[audit] 城市回填写库失败", exc_info=True)
         dates = sorted({s["day_date"] for s in state["stops"] if s.get("day_date")})
         for city in cities:
             try:
@@ -347,7 +382,7 @@ class AuditRunner:
                         "title": f"{city} {date_str} 的天气暂不可查",
                         "detail": status.reason or "",
                         "suggestion": f"{status.available_from.isoformat() if status.available_from else '出发前 3 天'}起可自动复查，届时按天气调整户外安排",
-                        "sources": [{"kind": "amap", "title": "高德天气预报", "url": None,
+                        "sources": [{"kind": "amap", "title": "地图天气预报", "url": None,
                                      "quoted": f"预报覆盖 {min(fdates)} 至 {max(fdates)}" if fdates else "",
                                      "fetched_at": None}],
                         "status": status.model_dump(mode="json"),
@@ -365,7 +400,7 @@ class AuditRunner:
                             "title": f"{city} {date_str} 有{fc.get('dayweather')}，当天安排了户外景点",
                             "detail": f"白天天气：{fc.get('dayweather')}，{fc.get('daytemp')}~{fc.get('nighttemp')}℃",
                             "suggestion": "备雨具，或把室内馆类调到这天",
-                            "sources": [{"kind": "amap", "title": "高德天气预报", "url": None,
+                            "sources": [{"kind": "amap", "title": "地图天气预报", "url": None,
                                          "quoted": f"{date_str} {fc.get('dayweather')}", "fetched_at": None}],
                             "status": LookupStatus(state="verified").model_dump(mode="json"),
                         })
@@ -517,12 +552,16 @@ class AuditRunner:
         questions: list[str] = []
         weather_notes: list[str] = []
 
+        stop_meta: dict[str, tuple[str, str]] = {}      # stop_id -> (名称, 日期)
         for day in itinerary.get("days", []):
             day_date = day.get("date")
             day_stops = [{**s, "day_date": day_date} for s in day.get("stops", [])
                          if not (s.get("kind") in ("station", "airport") and not s.get("poi_id"))]
             if not day_stops:
                 continue
+            for s in day_stops:
+                if s.get("stop_id"):
+                    stop_meta[s["stop_id"]] = (s.get("name") or "", day.get("date") or "")
 
             writer({"event": "agent_progress", "agent": "checker",
                     "message": f"核查 {day_date}（{len(day_stops)} 个地点）"})
@@ -541,7 +580,7 @@ class AuditRunner:
                     except (json.JSONDecodeError, Exception):  # noqa: B014
                         await asyncio.sleep(1.5)
                         try:
-                            detail = json.loads(await self.amap["poi_detail"](s["poi_id"]))
+                            detail = json.loads(await self.amap["poi_detail"](s["poi_id"], s.get("name", "")))
                             s["opentime_raw"] = detail.get("opentime_raw")
                         except Exception:
                             s["opentime_raw"] = None
@@ -578,6 +617,30 @@ class AuditRunner:
             status = (r.get("status") or {}).get("state", "")
             tag = {"verified": "已核实", "unverified": "未核实", "unavailable_now": "暂不可查"}.get(status, "")
             lines.append(f"- [{tag or '规则'}|{r['level']}] {r['date'] or ''} {r['title']}")
+        # 开放时间事实：没有风险 ≠ 没有信息——"周X开吗"这类问题需要知道正常开放的事实
+        hours_lines = []
+        for sid, card in acc_cards.items():
+            hours = card.get("hours") or {}
+            st = (hours.get("status") or {}).get("state")
+            raw = (hours.get("raw_text") or "").strip()
+            name, date = stop_meta.get(sid, ("", ""))
+            seasons = hours.get("seasons") or []
+            # 全年单一时段且一周七天都开放 → 明确写"每日开放"，模型才能回答"周X开吗"
+            if (len(seasons) == 1 and seasons[0].get("from_month_day") == "01-01"
+                    and seasons[0].get("to_month_day") == "12-31"
+                    and not seasons[0].get("closed_weekdays")
+                    and len(seasons[0].get("open") or {}) == 7):
+                slots = sorted({r for ranges in seasons[0]["open"].values() for r in ranges})
+                if st == "verified":
+                    hours_lines.append(f"- {name}（{date}）：每日开放 {'、'.join(slots)}（已核实，原文未提及闭馆日）")
+                    continue
+            if st == "verified" and raw:
+                hours_lines.append(f"- {name}（{date}）：营业 {raw}，行程当日未发现闭馆或时段冲突（已核实）")
+            elif st == "unverified" and raw:
+                hours_lines.append(f"- {name}（{date}）：营业时间原文「{raw}」未能可靠解析，请以官方渠道为准")
+        if hours_lines:
+            lines.append("各地点开放时间：")
+            lines.extend(hours_lines[:10])
         if questions:
             lines.append("要向用户确认：" + "；".join(questions[:5]))
         for note in final.get("weather_notes", []):

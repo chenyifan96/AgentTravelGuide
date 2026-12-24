@@ -38,18 +38,26 @@ def _version_dates(it: dict) -> tuple[str | None, str | None]:
 # ---------------------------------------------------------------- 配置
 @router.get("/config")
 async def get_config():
+    """页面初始化配置：地图提供方、是否配了地图 Key，以及前端需要的 Key。"""
     cfg = runtime.CTX.cfg
+    if cfg.map_provider == "baidu":
+        return {
+            "map_provider": "baidu",
+            "has_map": bool(cfg.baidu_web_ak),
+            "map_key": cfg.baidu_web_ak,
+            "map_secret": "",
+        }
     return {
+        "map_provider": "amap",
         "has_map": cfg.has_map,
-        "map_key": cfg.amap_maps_web_key if cfg.has_map else "",
-        "map_secret": cfg.amap_maps_web_key_encrypt if cfg.has_map else "",
+        "map_key": cfg.amap_maps_web_key,
+        "map_secret": cfg.amap_maps_web_key_encrypt,
     }
 
 
-# ---------------------------------------------------------------- 图片
 @router.post("/images")
 async def upload_image(file: UploadFile = File(...)):
-    cfg = runtime.CTX.cfg
+    """上传截图：原图与缩略图都存进数据库（解析用原图，入口只看缩略图）。"""
     raw = await file.read()
     if not raw:
         raise HTTPException(400, "空文件")
@@ -62,21 +70,19 @@ async def upload_image(file: UploadFile = File(...)):
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
 
-    image_id = await runtime.CTX.repo.save_image("", "")  # 先占位拿 id
-    base = cfg.data_path / "images"
-    path = base / f"{image_id}.png"
-    img.save(path, format="PNG")
-
     # 缩略图：入口 Agent 只看缩略图（实测完整截图会让入口跑偏且变慢）
     thumb = img.copy()
     w, h = thumb.size
     if max(w, h) > _THUMB_SIDE:
         scale = _THUMB_SIDE / max(w, h)
         thumb = thumb.resize((int(w * scale), int(h * scale)))
-    thumb_path = base / f"{image_id}.thumb.jpg"
-    thumb.save(thumb_path, format="JPEG", quality=85)
+    buf_full = io.BytesIO()
+    img.save(buf_full, format="PNG")
+    buf_thumb = io.BytesIO()
+    thumb.save(buf_thumb, format="JPEG", quality=85)
 
-    await runtime.CTX.repo.update_image_paths(image_id, str(path), str(thumb_path))
+    image_id = await runtime.CTX.repo.save_image(
+        buf_full.getvalue(), "image/png", buf_thumb.getvalue())
     return {"image_id": image_id}
 
 
@@ -132,13 +138,12 @@ async def rename_trip(trip_id: str, body: TripRename):
 
 @router.delete("/trips/{trip_id}")
 async def delete_trip(trip_id: str):
-    import os
-    files = await runtime.CTX.repo.delete_trip(trip_id)
-    for path in files:  # 图片文件一并清理
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    await runtime.CTX.repo.delete_trip(trip_id)
+    # 对话状态（检查点）在另一套表里，没有外键，这里单独删
+    try:
+        await runtime.CTX.checkpointer.delete_thread(trip_id)
+    except Exception:
+        logging.warning("删除行程 %s 的对话检查点失败", trip_id, exc_info=True)
     return {"deleted": trip_id}
 
 

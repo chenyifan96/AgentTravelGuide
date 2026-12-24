@@ -10,6 +10,7 @@ from fastmcp import FastMCP
 
 from travel_guard.amap.client import AmapMcp, AmapUnavailable
 from travel_guard.amap.tools import build_tools
+from travel_guard.providers.amap_provider import AmapProvider
 from travel_guard.rules import dates as rdates
 
 # 录制的真实返回样本（2026-12-22 实测）
@@ -78,7 +79,7 @@ async def test_error_maps_to_honest_reason(fake_mcp):
 
 async def test_brief_tools(fake_mcp):
     async with AmapMcp(fake_mcp) as amap:
-        tools = build_tools(amap)
+        tools = build_tools(AmapProvider(amap))
         detail = json.loads(await tools["poi_detail"]("B000A8UIN8"))
         assert detail["city"] == "北京"
         assert "周一全天关闭" in detail["opentime_raw"]
@@ -93,7 +94,7 @@ async def test_weather_for_date_status(fake_mcp):
     from travel_guard.agents.checker import _weather_for_date
 
     async with AmapMcp(fake_mcp) as amap:
-        tools = build_tools(amap)
+        tools = build_tools(AmapProvider(amap))
         wfd = _weather_for_date(tools["weather"])
 
         today = dt.date.today()

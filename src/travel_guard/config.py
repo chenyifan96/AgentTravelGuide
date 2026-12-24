@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Token Plan 专属网关（2026-12 实测可用，两个域名返回相同模型列表）
@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     """全部配置项。环境变量名见 .env.example。"""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env.local", ".env"),   # .env.local 放机器相关配置（如本地数据库连接），不进版本库
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -33,11 +33,19 @@ class Settings(BaseSettings):
     amap_maps_web_key: str = ""            # 页面地图底图（可选）
     amap_maps_web_key_encrypt: str = ""    # 页面地图安全密钥（可选）
 
+    # ---- 地图提供方 ----
+    map_provider: str = "amap"             # amap / baidu
+    # 字段名与历史环境变量名（BAIDU_MAP_*）不同，用别名显式绑定
+    baidu_server_ak: str = Field(default="", validation_alias="BAIDU_MAP_SERVER_AK")     # 百度服务端 AK
+    baidu_server_sk: str = Field(default="", validation_alias="BAIDU_MAP_SERVER_SK")     # 百度服务端 SK（SN 校验）
+    baidu_web_ak: str = Field(default="", validation_alias="BAIDU_MAP_WEB_AK")           # 百度浏览器端 AK（页面地图）
+
     # ---- 联网搜索 ----
     # 用百炼内置搜索（enable_search，含在 Token Plan 套餐里），不需要单独的搜索密钥
 
-    # ---- 目录 ----
-    data_dir: str = "./data"
+    # ---- 数据库 ----
+    database_url: str = "postgresql:///travel_guard"   # 云上形如 postgresql://用户:密码@主机:5432/库名
+    database_pool_max: int = 5
 
     # ---- 派生 ----
     @property
@@ -53,21 +61,6 @@ class Settings(BaseSettings):
         if not self.amap_maps_api_key:
             raise ValueError("未配置 AMAP_MAPS_API_KEY（高德托管 MCP 的 Key）")
         return "https://mcp.amap.com/mcp?key=" + self.amap_maps_api_key
-
-    @property
-    def data_path(self) -> Path:
-        p = Path(self.data_dir)
-        p.mkdir(parents=True, exist_ok=True)
-        (p / "images").mkdir(parents=True, exist_ok=True)
-        return p
-
-    @property
-    def db_path(self) -> Path:
-        return self.data_path / "travel.db"
-
-    @property
-    def checkpoint_path(self) -> Path:
-        return self.data_path / "checkpoints.db"
 
     @property
     def has_map(self) -> bool:

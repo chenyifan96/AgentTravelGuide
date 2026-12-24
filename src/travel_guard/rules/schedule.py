@@ -107,5 +107,5 @@ def _risk(kind, level, *, stop_ids, date, title, detail, suggestion="", sources=
 
 
 def _amap_source(name: str, quoted: str) -> dict:
-    return {"kind": "amap", "title": f"高德地点详情（{name}）营业时间原文",
+    return {"kind": "amap", "title": f"地图地点详情（{name}）营业时间原文",
             "url": None, "quoted": quoted[:200], "fetched_at": None}

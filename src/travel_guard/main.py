@@ -12,7 +12,9 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+from travel_guard.storage.migrate import migrate
 
 from travel_guard import runtime
 from travel_guard.agents.checker import make_checker_handler
@@ -25,6 +27,7 @@ from travel_guard.agents.planner import make_planner_handler
 from travel_guard.agents.transport import make_transport_handler
 from travel_guard.amap.client import AmapMcp
 from travel_guard.amap.tools import build_tools
+from travel_guard.providers.amap_provider import AmapProvider
 from travel_guard.api.routes import router
 from travel_guard.config import Settings
 from travel_guard.scheduler.recheck import recheck_due_trips
@@ -44,12 +47,33 @@ async def lifespan(app: FastAPI):
     if not cfg.api_key:
         raise RuntimeError("未配置 DASHSCOPE_TOKEN_PLAN_API_KEY（模型密钥）")
 
+    # 地图提供方：amap（默认）或 baidu。高德 MCP 两种模式都保持连接——
+    # 百度模式下天气走高德（配额独立），专属地图导出在高德额度恢复后可用。
+    if cfg.map_provider == "baidu" and not (cfg.baidu_server_ak and cfg.baidu_server_sk):
+        raise RuntimeError("MAP_PROVIDER=baidu 但未配置 BAIDU_MAP_SERVER_AK / BAIDU_MAP_SERVER_SK")
+
     async with AmapMcp(cfg.amap_mcp_url, max_concurrency=3) as amap:
-        async with Repo(cfg.db_path) as repo:
-            async with AsyncSqliteSaver.from_conn_string(str(cfg.checkpoint_path)) as checkpointer:
+        # 表结构迁移：启动时自动补齐（幂等；advisory lock 防两个实例同时迁）
+        ran = await migrate(cfg.database_url)
+        if ran:
+            log.info("[migrate] 本次执行：%s", "、".join(ran))
+        amap_provider = AmapProvider(amap)          # 天气/导出兜底（两种模式都可用）
+        if cfg.map_provider == "baidu":
+            from travel_guard.providers.baidu import BaiduProvider
+            provider = BaiduProvider(cfg.baidu_server_ak, cfg.baidu_server_sk,
+                                     weather_fallback=amap_provider.weather)
+            log.info("地图提供方：百度（天气走高德，配额独立）")
+        else:
+            provider = amap_provider
+            log.info("地图提供方：高德（托管 MCP）")
+
+        async with Repo(cfg.database_url, cfg.database_pool_max) as repo:
+            async with AsyncPostgresSaver.from_conn_string(cfg.database_url) as checkpointer:
+                await checkpointer.setup()           # 首次建检查点表，之后是空操作
                 runtime.CTX.cfg = cfg
                 runtime.CTX.amap = amap
                 runtime.CTX.repo = repo
+                runtime.CTX.map_provider = cfg.map_provider
                 runtime.CTX.checkpointer = checkpointer
 
                 # 模型：主模型管入口/解析/规划，worker 模型管核查/交通（设计 4.2）
@@ -60,7 +84,7 @@ async def lifespan(app: FastAPI):
                 from travel_guard.websearch.search import build_web_search_tool
                 web_search_tool = await build_web_search_tool(cfg, make_model)
 
-                amap_tools = build_tools(amap)
+                amap_tools = build_tools(provider, repo)
                 # 先建各功能 Agent 的 handler，再装配入口（planner 排草稿后要直接调核查/交通体检）
                 parser_h = await make_parser_handler(amap_tools, main_model)
                 checker_h = await make_checker_handler(amap_tools, worker_model, worker_model, web_search_tool)
@@ -131,7 +155,8 @@ async def lifespan(app: FastAPI):
                 sched.start()
                 app.state.scheduler = sched
 
-                log.info("装配完成：入口 Agent（5 个派发工具）+ 业务库 %s", cfg.db_path)
+                log.info("装配完成：入口 Agent（5 个派发工具）+ 业务库 %s",
+                         cfg.database_url.rpartition("@")[-1] or cfg.database_url)
                 yield
                 sched.shutdown(wait=False)
 

@@ -8,3 +8,4 @@ __pycache__/
 evals/samples/resolved/
 evals/samples/images/
 .DS_Store
+.env.local

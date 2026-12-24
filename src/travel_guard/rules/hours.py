@@ -14,6 +14,49 @@ WEEK_CN = "一二三四五六日"
 _TD_RE = re.compile(r"^\d{2}:\d{2}$")
 _RANGE_RE = re.compile(r"^\d{2}:\d{2}-\d{2}:\d{2}$")
 _MD_RE = re.compile(r"^\d{2}-\d{2}$")
+# "08:00-17:00" 这类纯每日时段（支持 1-2 位小时、多种连接符）
+_SIMPLE_RANGE_RE = re.compile(r"(\d{1,2})[:：](\d{2})\s*[-—–~～至]\s*(\d{1,2})[:：](\d{2})")
+# 出现这些结构词的原文交给主解析（模型），不当"纯每日时段"处理
+_STRUCTURAL_RE = re.compile(r"周[一二三四五六日末]|星期|闭馆|休馆|节假日|节假日除外|\d{1,2}月")
+
+
+def parse_simple_daily(text: str | None) -> dict[str, Any] | None:
+    """识别"纯每日时段"原文（如 "08:00-17:00"、"00:00-24:00"、"全天开放"）。
+
+    命中则确定性生成"全年每日开放"的结构（不再走模型解析）；否则返回 None。
+    原文里出现星期/闭馆/季节等结构词时返回 None，交给主解析。
+    """
+    if not text:
+        return None
+    t = text.strip().rstrip("。")
+    if t in ("全天开放", "全天"):
+        slots = ["00:00-24:00"]
+    else:
+        ranges = _SIMPLE_RANGE_RE.findall(t)
+        if not ranges:
+            return None
+        residual = re.sub(r"[\s,，;；。/（）()【】\[\]]", "", _SIMPLE_RANGE_RE.sub("", t))
+        if residual:                      # 除时段外还有其他文字 → 交给主解析
+            return None
+        slots = []
+        for h1, m1, h2, m2 in ranges:
+            start = int(h1) * 60 + int(m1)
+            end = 1440 if (int(h2) == 24 and int(m2) == 0) else int(h2) * 60 + int(m2)
+            if end <= start:
+                return None
+            slots.append(f"{int(h1):02d}:{m1}-{int(h2):02d}:{m2}")
+    season = {
+        "from_month_day": "01-01", "to_month_day": "12-31",
+        "open": {f"周{c}": list(slots) for c in WEEK_CN},
+        "closed_weekdays": [],
+        "last_entry": None,
+        "note": "原文仅给出每日开放时段，视为每日开放",
+    }
+    seasons, err = validate_hours({"seasons": [season]})
+    if err or not seasons:
+        return None
+    return {"raw_text": text, "seasons": seasons,
+            "status": {"state": "verified", "reason": None}}
 
 
 def validate_hours(parsed: dict[str, Any]) -> tuple[list[dict], str | None]:

@@ -7,6 +7,17 @@ import re
 
 WEEK_CN = "一二三四五六日"
 
+# 产品面向国内用户："今天"一律按北京时间算，不看机器时区。
+# 部署容器的时区多半是 UTC，直接用 date.today() 会在北京时间 0~8 点差一天，
+# 星期几跟着错（闭馆日判断、复检窗口都会受影响）。用固定偏移，不依赖系统时区数据。
+BEIJING = dt.timezone(dt.timedelta(hours=8), "北京")
+
+
+def today() -> dt.date:
+    """今天的日期（北京时间）。全项目的"今天"都从这里取，不要直接用 date.today()。"""
+    return dt.datetime.now(BEIJING).date()
+
+
 # "2027-01-18" 或 "2027/1/18"
 _ISO_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$")
 
