@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>旅行避坑助手</title>
+<title>旅行规划师</title>
 <link rel="icon" href="data:,">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -11,11 +11,87 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap" media="print" onload="this.media='all'">
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
+<body class="auth">
+<!-- 登录页：未登录时的整页视图（body.auth 时显示，功能页隐藏）。
+     左侧是产品世界的路线时刻，右侧是安静的表单。 -->
+<section id="login-page" aria-labelledby="login-title">
+  <div class="lp-visual">
+    <div class="lp-brand">
+      <span class="mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.5 12.5C5.5 12.5 5.5 3.5 8.5 3.5c2.2 0 2.8 3.2 5 3.6" stroke="#b85c1a" stroke-width="1.5" stroke-dasharray="3 2.5" stroke-linecap="round"/><circle cx="2.5" cy="12.5" r="2.2" fill="#e07a2f"/><circle cx="13.5" cy="7.5" r="2" fill="#fffdf9" stroke="#b85c1a" stroke-width="1.5"/></svg></span>
+      旅行规划师
+    </div>
+    <h2 id="login-title">出发前，把行程查一遍</h2>
+    <p class="lp-sub">闭馆、预约、交通衔接、天气风险，一份行程全查到；查出的问题顺手改好，再导出到高德地图。</p>
+    <!-- 路线时刻：一条点线路线串起真实地点（数据来自真实排好的成都一天） -->
+    <svg class="lp-map" viewBox="0 0 600 400" role="img" aria-label="示意路线图：一天行程的五个地点由点线路线串联">
+      <g stroke="var(--line)" stroke-width="1">
+        <path d="M0 84 H600 M0 176 H600 M0 268 H600 M0 352 H600"/>
+        <path d="M96 0 V400 M208 0 V400 M320 0 V400 M432 0 V400 M544 0 V400"/>
+      </g>
+      <path d="M-20 344 C 120 316, 220 372, 352 340 S 548 292, 620 312"
+            stroke="var(--tint-info)" stroke-width="26" fill="none"/>
+      <path d="M72 306 L 168 220 L 288 252 L 396 140 L 470 84"
+            stroke="var(--accent)" stroke-width="2.5" stroke-dasharray="7 7"
+            fill="none" stroke-linecap="round"/>
+      <g class="lp-stop">
+        <circle cx="72" cy="306" r="9" fill="var(--accent)"/>
+        <text class="lp-no" x="72" y="310">1</text>
+        <text class="lp-name" x="92" y="302">成都大熊猫繁育研究基地</text>
+        <text class="lp-time" x="92" y="318">07:45 · 景点</text>
+      </g>
+      <g class="lp-stop">
+        <circle cx="168" cy="220" r="9" fill="var(--accent)"/>
+        <text class="lp-no" x="168" y="224">2</text>
+        <text class="lp-name" x="168" y="194" text-anchor="middle">龙抄手（春熙路总店）</text>
+        <text class="lp-time" x="168" y="210" text-anchor="middle">12:30 · 用餐</text>
+      </g>
+      <g class="lp-stop">
+        <circle cx="288" cy="252" r="9" fill="var(--accent)"/>
+        <text class="lp-no" x="288" y="256">3</text>
+        <text class="lp-name" x="288" y="288" text-anchor="middle">人民公园 · 鹤鸣茶社</text>
+        <text class="lp-time" x="288" y="304" text-anchor="middle">14:45 · 景点</text>
+      </g>
+      <g class="lp-stop">
+        <circle cx="396" cy="140" r="9" fill="var(--accent)"/>
+        <text class="lp-no" x="396" y="144">4</text>
+        <text class="lp-name" x="416" y="136">电台巷火锅</text>
+        <text class="lp-time" x="416" y="152">17:30 · 晚餐</text>
+      </g>
+      <g class="lp-stop">
+        <circle cx="470" cy="84" r="9" fill="var(--accent-deep)"/>
+        <text class="lp-no" x="470" y="88">5</text>
+        <text class="lp-name" x="490" y="70">春熙路</text>
+        <text class="lp-time" x="490" y="86">19:15 · 夜景漫步</text>
+      </g>
+    </svg>
+  </div>
+  <div class="lp-form">
+    <form id="login-form" novalidate>
+      <div class="lp-tabs" role="tablist">
+        <button type="button" id="login-tab-login" class="active" role="tab" aria-selected="true">登录</button>
+        <button type="button" id="login-tab-register" role="tab" aria-selected="false">注册</button>
+      </div>
+      <label class="lp-field">邮箱
+        <input id="login-email" type="email" autocomplete="email" placeholder="you@example.com">
+      </label>
+      <label class="lp-field">密码
+        <input id="login-password" type="password" autocomplete="current-password" placeholder="输入密码">
+      </label>
+      <p id="register-hint" class="muted small hidden">密码至少 8 位，用于保护你的行程数据</p>
+      <div id="login-error" class="small hidden" role="alert"></div>
+      <button id="login-ok" type="submit">登录</button>
+    </form>
+  </div>
+</section>
+
 <header>
-  <h1><span class="mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.5 12.5C5.5 12.5 5.5 3.5 8.5 3.5c2.2 0 2.8 3.2 5 3.6" stroke="#b85c1a" stroke-width="1.5" stroke-dasharray="3 2.5" stroke-linecap="round"/><circle cx="2.5" cy="12.5" r="2.2" fill="#e07a2f"/><circle cx="13.5" cy="7.5" r="2" fill="#fffdf9" stroke="#b85c1a" stroke-width="1.5"/></svg></span>旅行避坑助手</h1>
+  <h1><span class="mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.5 12.5C5.5 12.5 5.5 3.5 8.5 3.5c2.2 0 2.8 3.2 5 3.6" stroke="#b85c1a" stroke-width="1.5" stroke-dasharray="3 2.5" stroke-linecap="round"/><circle cx="2.5" cy="12.5" r="2.2" fill="#e07a2f"/><circle cx="13.5" cy="7.5" r="2" fill="#fffdf9" stroke="#b85c1a" stroke-width="1.5"/></svg></span>旅行规划师</h1>
   <span id="map-status" class="muted"></span>
   <button id="export-btn" class="ghost hidden">导出到高德</button>
+  <span id="user-area" class="hidden">
+    <span id="user-email" class="muted small"></span>
+    <button id="logout-btn" class="ghost">退出</button>
+  </span>
 </header>
 
 <main>

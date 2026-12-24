@@ -70,18 +70,28 @@ class Repo:
             await cur.execute(sql, params)
 
     # ------------------------------------------------------------ 行程与版本
-    async def create_trip(self, title: str = "我的行程") -> str:
+    async def create_trip(self, title: str = "我的行程",
+                          user_id: str | None = None) -> str:
         trip_id = short_id("trip")
         await self._exec(
-            "INSERT INTO trips (id, title, created_at) VALUES (%s, %s, %s)",
-            (trip_id, title, utcnow()))
+            "INSERT INTO trips (id, title, user_id, created_at) VALUES (%s, %s, %s, %s)",
+            (trip_id, title, user_id, utcnow()))
         return trip_id
 
-    async def get_trip(self, trip_id: str) -> dict[str, Any] | None:
+    async def get_trip(self, trip_id: str,
+                       user_id: str | None = None) -> dict[str, Any] | None:
+        """行程详情。给了 user_id 就只返回属于该用户的（不是自己的按不存在处理）。"""
+        if user_id:
+            return await self._one(
+                "SELECT * FROM trips WHERE id = %s AND user_id = %s", (trip_id, user_id))
         return await self._one("SELECT * FROM trips WHERE id = %s", (trip_id,))
 
-    async def list_trips(self) -> list[dict[str, Any]]:
-        """全部行程，按创建时间倒序（历史规划列表）。"""
+    async def list_trips(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        """行程列表，按创建时间倒序（历史规划列表）。给了 user_id 只列该用户的。"""
+        if user_id:
+            return await self._all(
+                "SELECT id, title, start_date, end_date, current_version_id, created_at"
+                " FROM trips WHERE user_id = %s ORDER BY created_at DESC", (user_id,))
         return await self._all(
             "SELECT id, title, start_date, end_date, current_version_id, created_at"
             " FROM trips ORDER BY created_at DESC")
@@ -135,12 +145,13 @@ class Repo:
 
     # ------------------------------------------------------------ 图片（存库，不落盘）
     async def save_image(self, content: bytes, mime: str, thumb: bytes,
-                         trip_id: str | None = None) -> str:
+                         trip_id: str | None = None,
+                         user_id: str | None = None) -> str:
         image_id = short_id("img")
         await self._exec(
-            "INSERT INTO images (id, trip_id, mime, content, thumb, created_at)"
-            " VALUES (%s, %s, %s, %s, %s, %s)",
-            (image_id, trip_id, mime, content, thumb, utcnow()))
+            "INSERT INTO images (id, trip_id, user_id, mime, content, thumb, created_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (image_id, trip_id, user_id, mime, content, thumb, utcnow()))
         # 原图只在解析当轮用，超 24 小时的置空（不依赖定时器，serverless 上也能生效）
         await self._exec(
             "UPDATE images SET content = NULL WHERE content IS NOT NULL"
@@ -148,7 +159,7 @@ class Repo:
         return image_id
 
     async def get_image(self, image_id: str) -> dict[str, Any] | None:
-        return await self._one("SELECT id, trip_id, mime, content, thumb, created_at"
+        return await self._one("SELECT id, trip_id, user_id, mime, content, thumb, created_at"
                                " FROM images WHERE id = %s", (image_id,))
 
     async def update_image_trip(self, image_id: str, trip_id: str) -> None:
@@ -301,3 +312,91 @@ class Repo:
             "SELECT max(created_at) AS at FROM rechecks WHERE trip_id = %s", (trip_id,))
         at = row["at"] if row else None
         return at.astimezone(BEIJING).date().isoformat() if at else None
+
+    # ------------------------------------------------------------ 用户与会话
+    async def create_user(self, email: str, password_hash: str,
+                          display_name: str = "") -> str:
+        user_id = short_id("usr")
+        await self._exec(
+            "INSERT INTO users (id, email, password_hash, display_name, created_at)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            (user_id, email, password_hash, display_name, utcnow()))
+        return user_id
+
+    async def get_user(self, user_id: str) -> dict[str, Any] | None:
+        return await self._one("SELECT * FROM users WHERE id = %s", (user_id,))
+
+    async def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        return await self._one("SELECT * FROM users WHERE email = %s", (email.lower(),))
+
+    async def update_user_password(self, user_id: str, password_hash: str) -> None:
+        await self._exec("UPDATE users SET password_hash = %s WHERE id = %s",
+                         (password_hash, user_id))
+
+    async def delete_user(self, user_id: str) -> None:
+        """删除用户。行程、图片、画像、会话由外键级联删除。"""
+        await self._exec("DELETE FROM users WHERE id = %s", (user_id,))
+
+    async def create_session(self, user_id: str, token_digest: str,
+                             expires_at: datetime, user_agent: str = "") -> None:
+        now = utcnow()
+        await self._exec(
+            "INSERT INTO sessions (id, user_id, created_at, last_seen_at,"
+            " expires_at, user_agent) VALUES (%s, %s, %s, %s, %s, %s)",
+            (token_digest, user_id, now, now, expires_at, user_agent[:200]))
+
+    async def get_session(self, token_digest: str) -> dict[str, Any] | None:
+        return await self._one("SELECT * FROM sessions WHERE id = %s", (token_digest,))
+
+    async def touch_session(self, token_digest: str, expires_at: datetime) -> None:
+        """滑动续期：使用中把过期时间往后推。"""
+        await self._exec(
+            "UPDATE sessions SET last_seen_at = %s, expires_at = %s WHERE id = %s",
+            (utcnow(), expires_at, token_digest))
+
+    async def delete_session(self, token_digest: str) -> None:
+        await self._exec("DELETE FROM sessions WHERE id = %s", (token_digest,))
+
+    async def delete_other_sessions(self, user_id: str, keep_digest: str) -> None:
+        """改密码后踢掉其它设备；keep_digest 是当前会话。"""
+        await self._exec(
+            "DELETE FROM sessions WHERE user_id = %s AND id <> %s",
+            (user_id, keep_digest))
+
+    async def list_user_trip_ids(self, user_id: str) -> list[str]:
+        rows = await self._all("SELECT id FROM trips WHERE user_id = %s", (user_id,))
+        return [r["id"] for r in rows]
+
+    async def claim_orphans(self, user_id: str) -> dict[str, int]:
+        """把没有归属的存量行程和图片认领给某账号（本机开发库用，返回认领数量）。
+
+        画像在这里一并搬运：旧库里画像挂在占位 user_id='local' 下，目标账号还没有
+        画像时直接改主键搬过去，已有画像时把两份浅合并（新值优先）。
+        """
+        counts: dict[str, int] = {}
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            async with conn.transaction():
+                await cur.execute(
+                    "UPDATE trips SET user_id = %s WHERE user_id IS NULL", (user_id,))
+                counts["trips"] = cur.rowcount
+                await cur.execute(
+                    "UPDATE images SET user_id = %s WHERE user_id IS NULL", (user_id,))
+                counts["images"] = cur.rowcount
+                await cur.execute("SELECT data FROM profiles WHERE user_id = 'local'")
+                old = await cur.fetchone()
+                if old:
+                    await cur.execute("SELECT data FROM profiles WHERE user_id = %s",
+                                      (user_id,))
+                    mine = await cur.fetchone()
+                    merged = {**(mine["data"] if mine else {}), **old["data"]}
+                    await cur.execute(
+                        "INSERT INTO profiles (user_id, data, updated_at)"
+                        " VALUES (%s, %s, %s)"
+                        " ON CONFLICT (user_id) DO UPDATE SET data = EXCLUDED.data,"
+                        " updated_at = EXCLUDED.updated_at",
+                        (user_id, Jsonb(merged), utcnow()))
+                    await cur.execute("DELETE FROM profiles WHERE user_id = 'local'")
+                    counts["profile"] = 1
+                else:
+                    counts["profile"] = 0
+        return counts

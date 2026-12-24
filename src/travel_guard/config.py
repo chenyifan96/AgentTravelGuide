@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     # ---- 联网搜索 ----
     # 用百炼内置搜索（enable_search，含在 Token Plan 套餐里），不需要单独的搜索密钥
 
+    # ---- 账号与安全 ----
+    cron_token: str = ""       # 定时复检接口 /api/recheck/due 的内部令牌；为空则该接口一律 403
+
     # ---- 数据库 ----
     database_url: str = "postgresql:///travel_guard"   # 云上形如 postgresql://用户:密码@主机:5432/库名
     database_pool_max: int = 5

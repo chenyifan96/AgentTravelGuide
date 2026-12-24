@@ -43,14 +43,118 @@ function stopStatus() {
   statusEl.classList.add("hidden");
 }
 
+// ---------- 会话（登录 / 注册 / 退出）与 API 包装 ----------
+/* 所有业务请求走 api()：401（未登录/会话过期）时弹出登录卡片。
+   auth 接口自身不走这层（登录失败要就地提示，不能弹回自己）。 */
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  if (res.status === 401 && !url.includes("/auth/")) showLogin("登录已过期，请重新登录");
+  return res;
+}
+
+let loginMode = "login";        // "login" | "register"
+
+function showLogin(reason) {
+  document.body.classList.add("auth");   // 整页登录视图，隐藏功能页
+  const err = $("#login-error");
+  err.textContent = reason || "";
+  err.classList.toggle("hidden", !reason);
+  setLoginMode(loginMode);
+  $("#login-email").focus();
+}
+
+function setLoginMode(mode) {
+  loginMode = mode;
+  $("#login-tab-login").classList.toggle("active", mode === "login");
+  $("#login-tab-register").classList.toggle("active", mode === "register");
+  $("#login-tab-login").setAttribute("aria-selected", String(mode === "login"));
+  $("#login-tab-register").setAttribute("aria-selected", String(mode === "register"));
+  $("#login-ok").textContent = mode === "login" ? "登录" : "注册";
+  $("#register-hint").classList.toggle("hidden", mode !== "register");
+  $("#login-password").autocomplete = mode === "login" ? "current-password" : "new-password";
+}
+
+let submitting = false;
+async function submitLogin(e) {
+  e.preventDefault();            // 表单 submit：输入框里的 Enter 也走到这里
+  if (submitting) return;
+  const email = $("#login-email").value.trim();
+  const password = $("#login-password").value;
+  const err = $("#login-error");
+  err.classList.add("hidden");
+  if (!email || !password) {
+    err.textContent = "请填邮箱和密码";
+    err.classList.remove("hidden");
+    return;
+  }
+  submitting = true;
+  $("#login-ok").disabled = true;
+  try {
+    let res;
+    try {
+      res = await fetch(`/api/auth/${loginMode}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+    } catch (_) {
+      throw new Error("网络不通，稍后再试");
+    }
+    if (!res.ok) {
+      let msg = `失败（HTTP ${res.status}）`;
+      try { msg = (await res.json()).detail || msg; } catch (_) { /* 非 JSON 保持默认 */ }
+      if (typeof msg !== "string") msg = "邮箱或密码的格式不对";   // 422 的 detail 是数组
+      throw new Error(msg);
+    }
+    const me = await res.json();
+    document.body.classList.remove("auth");   // 回到功能页
+    $("#user-email").textContent = me.display_name ? `${me.display_name}（${me.email}）` : me.email;
+    $("#user-area").classList.remove("hidden");
+    $("#login-password").value = "";
+    await init();                 // 登录成功，拉起整个页面
+  } catch (ex) {
+    err.textContent = ex.message || "登录失败，请重试";
+    err.classList.remove("hidden");
+  } finally {
+    submitting = false;
+    $("#login-ok").disabled = false;
+  }
+}
+
+function bindAuthEvents() {
+  $("#login-form").addEventListener("submit", submitLogin);
+  $("#login-tab-login").addEventListener("click", () => setLoginMode("login"));
+  $("#login-tab-register").addEventListener("click", () => setLoginMode("register"));
+  $("#logout-btn").addEventListener("click", async () => {
+    try { await fetch("/api/auth/logout", { method: "POST" }); } catch (_) { /* 退出尽力而为 */ }
+    localStorage.removeItem("trip_id");
+    location.reload();          // 回到登录页
+  });
+}
+
+async function startup() {
+  bindAuthEvents();
+  let res;
+  try {
+    res = await fetch("/api/auth/me");
+  } catch (e) {
+    res = { ok: false };
+  }
+  if (!res.ok) { showLogin(); return; }
+  const me = await res.json();
+  $("#user-email").textContent = me.display_name ? `${me.display_name}（${me.email}）` : me.email;
+  $("#user-area").classList.remove("hidden");
+  await init();
+}
+
 // ---------- 初始化与历史规划 ----------
 async function init() {
-  config = await fetch("/api/config").then((r) => r.json());
+  config = await api("/api/config").then((r) => r.json());
   $("#map-status").textContent = config.has_map ? "地图已启用" : "未配置地图 Key";
   if (config.has_map) loadMapLib();
 
   // 恢复最近用的行程；不在列表里就取最近创建的；一个都没有才新建
-  const trips = await fetch("/api/trips").then((r) => r.json());
+  const trips = await api("/api/trips").then((r) => r.json());
   tripId = localStorage.getItem("trip_id");
   if (!tripId || tripId === "undefined" || !trips.some((t) => t.id === tripId)) {
     tripId = trips[0]?.id || null;
@@ -63,7 +167,7 @@ async function init() {
 }
 
 async function renderTripSidebar() {
-  const trips = await fetch("/api/trips").then((r) => r.json());
+  const trips = await api("/api/trips").then((r) => r.json());
   const el = $("#trip-list");
   el.innerHTML = "";
   for (const t of trips) {
@@ -75,7 +179,7 @@ async function renderTripSidebar() {
     const renameTrip = () => {
       openModal("重命名规划", "规划名称", t.title, async (title) => {
         if (!title) return;
-        await fetch(`/api/trips/${t.id}`, {
+        await api(`/api/trips/${t.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ title }),
@@ -92,13 +196,13 @@ async function renderTripSidebar() {
         let start = d, end = d2 || "";
         if (end && end < start) [start, end] = [end, start];   // 选反了自动对调
         if (t.current_version_id) {
-          await fetch(`/api/versions/${t.current_version_id}/dates`, {
+          await api(`/api/versions/${t.current_version_id}/dates`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ start_date: start, end_date: end || undefined }),
           });
         } else {
-          await fetch(`/api/trips/${t.id}`, {
+          await api(`/api/trips/${t.id}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ title: t.title, start_date: start, end_date: end || undefined }),
@@ -127,8 +231,8 @@ async function renderTripSidebar() {
     del.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm(`删除「${t.title}」及其全部对话和版本？`)) return;
-      await fetch(`/api/trips/${t.id}`, { method: "DELETE" });
-      const trips = (await fetch("/api/trips").then((r) => r.json()))
+      await api(`/api/trips/${t.id}`, { method: "DELETE" });
+      const trips = (await api("/api/trips").then((r) => r.json()))
         .filter((x) => x.id !== t.id);
       if (t.id === tripId) {
         if (trips[0]) {
@@ -182,7 +286,7 @@ function closeModal() {
 }
 
 async function createTrip(greet, title) {
-  const res = await fetch("/api/trips", {
+  const res = await api("/api/trips", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title: (title || "").trim() || "我的行程" }),
@@ -208,7 +312,7 @@ async function enterTrip(id) {
 
 async function loadHistory() {
   if (!tripId) return;
-  const msgs = await fetch(`/api/trips/${tripId}/messages`).then((r) => r.json()).catch(() => []);
+  const msgs = await api(`/api/trips/${tripId}/messages`).then((r) => r.json()).catch(() => []);
   // 找到最后一条带【可选项】的助手消息：若它之后没有用户回复，说明问题还悬着，选项保持可点
   let liveOptionsIdx = -1;
   (msgs || []).forEach((m, i) => {
@@ -350,7 +454,7 @@ fileInput.addEventListener("change", async () => {
     }
     const form = new FormData();
     form.append("file", file);
-    const res = await fetch("/api/images", { method: "POST", body: form });
+    const res = await api("/api/images", { method: "POST", body: form });
     if (res.ok) {
       const { image_id } = await res.json();
       pendingImages.push(image_id);
@@ -417,7 +521,7 @@ async function send(forcedText) {
   startElapsed();
 
   try {
-    const res = await fetch(`/api/trips/${tripId}/chat`, {
+    const res = await api(`/api/trips/${tripId}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text, image_ids: imgs }),
@@ -526,7 +630,7 @@ function agentName(key) {
 // ---------- 行程 / 版本 / 风险 ----------
 async function refreshTrip() {
   if (!tripId) return;
-  const res = await fetch(`/api/trips/${tripId}`);
+  const res = await api(`/api/trips/${tripId}`);
   if (!res.ok) return;
   const data = await res.json();
   renderVersions(data);
@@ -555,7 +659,7 @@ function renderVersions(data) {
     chip.title = `${v.id} · 点击${isCur ? "刷新" : "切换"}到该版本`;
     chip.onclick = async () => {
       if (isCur) { await refreshTrip(); return; }
-      await fetch(`/api/trips/${tripId}/versions/${v.id}/activate`, { method: "POST" });
+      await api(`/api/trips/${tripId}/versions/${v.id}/activate`, { method: "POST" });
       await refreshTrip();
     };
     el.appendChild(chip);
@@ -738,7 +842,7 @@ function renderRisk(el, r, level) {
 async function renderTodos() {
   const el = $("#todos");
   if (!tripId) { el.classList.add("hidden"); return; }
-  const res = await fetch(`/api/trips/${tripId}/todos`).catch(() => null);
+  const res = await api(`/api/trips/${tripId}/todos`).catch(() => null);
   if (!res || !res.ok) { el.classList.add("hidden"); return; }
   const { items } = await res.json();
   if (!items.length) { el.classList.add("hidden"); return; }
@@ -768,7 +872,7 @@ async function renderTodos() {
       : "";
     box.onclick = async () => {
       box.disabled = true;
-      await fetch(`/api/trips/${tripId}/todos/toggle`, {
+      await api(`/api/trips/${tripId}/todos/toggle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key: it.key, done: !it.done }),
@@ -912,4 +1016,4 @@ function svgRoute(stops) {
   return `<svg viewBox="0 0 ${W} ${H}"><rect width="${W}" height="${H}" fill="#efe9dd"/>${line}${dots.join("")}</svg>`;
 }
 
-init();
+startup();

@@ -1,4 +1,4 @@
-/* 旅行避坑助手 · 行程页面
+/* 旅行规划师 · 行程页面
    方向：可靠、利落、有路感——旅行者桌面的暖沙纸色，路线点线是全站签名。
    中性色带纸的暖调，点缀色是地图上的路线橙；黑白对比留给风险面板这一个 moment。 */
 :root {
@@ -173,6 +173,63 @@ img.qr { width: 140px; height: 140px; align-self: flex-start; border-radius: 8px
 .modal-actions button { border: 1px solid var(--line); background: var(--panel); border-radius: 8px;
   padding: 6px 16px; cursor: pointer; font: inherit; }
 .modal-actions #modal-ok { background: var(--accent-deep); color: #fff; border-color: var(--accent-deep); }
+
+/* ---------- 登录页（未登录时的整页视图，body.auth 控制） ----------
+   左侧是产品世界的"路线时刻"，右侧安静的表单；中性色与点缀色沿用功能页。 */
+#login-page { display: none; }
+body.auth #login-page { display: grid; grid-template-columns: minmax(0, 1fr) 400px; height: 100vh; }
+body.auth > header, body.auth > main { display: none; }
+
+.lp-visual { padding: 48px 56px 40px; display: flex; flex-direction: column; min-width: 0; }
+.lp-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
+.lp-brand .mark { display: inline-flex; }
+.lp-brand svg { display: block; }
+#login-title { font-size: 28px; font-weight: 600; letter-spacing: -0.01em;
+  margin: 40px 0 12px; text-wrap: balance; }
+.lp-sub { margin: 0; max-width: 40em; color: var(--text-2); font-size: 14px; line-height: 1.7; }
+.lp-map { margin: auto 0; width: 100%; max-width: 640px; align-self: center; }
+.lp-stop .lp-no { fill: var(--panel); font-size: 11px; font-weight: 600; text-anchor: middle; }
+.lp-stop .lp-name { fill: var(--text); font-size: 12px; font-weight: 500; }
+.lp-stop .lp-time { fill: var(--muted); font-size: 11px; }
+
+.lp-form { background: var(--panel); border-left: 1px solid var(--line);
+  display: flex; align-items: center; justify-content: center; padding: 32px; }
+#login-form { width: 100%; max-width: 300px; }
+.lp-tabs { display: flex; gap: 24px; margin-bottom: 24px; }
+.lp-tabs button { background: none; border: none; padding: 0 0 6px; font-size: 15px;
+  color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; }
+.lp-tabs button.active { color: var(--text); font-weight: 500; border-bottom-color: var(--accent); }
+.lp-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px;
+  color: var(--text-2); margin-bottom: 16px; }
+.lp-field input { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+  font: inherit; background: var(--panel); color: var(--text); }
+.lp-field input::placeholder { color: var(--muted); }
+.lp-field input:focus { border-color: var(--accent-deep); outline: none; }
+#register-hint { margin: -6px 0 12px; }
+#login-error { color: var(--high); background: var(--tint-high); border-radius: 8px;
+  padding: 8px 12px; margin: 0 0 12px; }
+#login-ok { display: block; width: 100%; border: none; background: var(--accent-deep);
+  color: #fff; border-radius: 8px; padding: 11px; font-size: 14px; font-weight: 500;
+  cursor: pointer; margin-top: 8px; }
+#login-ok:hover { background: #a04e14; }
+#login-ok:disabled { opacity: .6; cursor: default; }
+
+/* 进场：一次淡入上移，表单稍迟半拍 */
+body.auth .lp-visual, body.auth .lp-form { animation: lp-in .35s ease-out both; }
+body.auth .lp-form { animation-delay: .06s; }
+@keyframes lp-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+@media (max-width: 880px) {
+  body.auth #login-page { grid-template-columns: 1fr; height: auto; min-height: 100vh; }
+  .lp-visual { padding: 32px 24px 24px; }
+  #login-title { margin-top: 20px; }
+  .lp-map { display: none; }        /* 小屏先保表单 */
+  .lp-form { border-left: none; border-top: 1px solid var(--line); padding: 24px; }
+}
+/* 页头用户区（邮箱 + 退出） */
+#user-area { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+#logout-btn { border: 1px solid var(--line); background: var(--panel); border-radius: 8px;
+  padding: 4px 12px; cursor: pointer; font: inherit; }
 
 /* 地图与日期联动 */
 .day-title.on-map { text-decoration: underline dotted; }

@@ -1,4 +1,9 @@
-"""HTTP 路由与 SSE 推送（代码设计方案第 11 节）。"""
+"""HTTP 路由与 SSE 推送（代码设计方案第 11 节）。
+
+路由器拆分（v0.6 阶段 2）：`public` 是不需要登录的（健康检查、定时复检），
+`router` 里的接口全部要求登录，且带 {trip_id}/{version_id} 的都校验归属——
+不是自己的资源按 404 处理，不暴露存在性。账号接口在 api/auth_routes.py。
+"""
 
 from __future__ import annotations
 
@@ -9,18 +14,20 @@ import time
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
 from travel_guard import runtime
 from travel_guard.agents.entry import UserContext, build_context_message
+from travel_guard.auth.deps import current_user, owned_trip, owned_trip_of_version
 from travel_guard.rules import dates as rdates
 from travel_guard.rules import schedule as rsched
 
 log = logging.getLogger(__name__)
-router = APIRouter(prefix="/api")
+public = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", dependencies=[Depends(current_user)])
 
 _THUMB_SIDE = 512
 
@@ -56,7 +63,7 @@ async def get_config():
 
 
 @router.post("/images")
-async def upload_image(file: UploadFile = File(...)):
+async def upload_image(file: UploadFile = File(...), user: dict = Depends(current_user)):
     """上传截图：原图与缩略图都存进数据库（解析用原图，入口只看缩略图）。"""
     raw = await file.read()
     if not raw:
@@ -82,7 +89,8 @@ async def upload_image(file: UploadFile = File(...)):
     thumb.save(buf_thumb, format="JPEG", quality=85)
 
     image_id = await runtime.CTX.repo.save_image(
-        buf_full.getvalue(), "image/png", buf_thumb.getvalue())
+        buf_full.getvalue(), "image/png", buf_thumb.getvalue(),
+        user_id=user["user_id"])
     return {"image_id": image_id}
 
 
@@ -92,14 +100,14 @@ class TripIn(BaseModel):
 
 
 @router.get("/trips")
-async def list_trips():
-    """历史规划列表（新规划 / 切换历史行程用）。"""
-    return await runtime.CTX.repo.list_trips()
+async def list_trips(user: dict = Depends(current_user)):
+    """历史规划列表（新规划 / 切换历史行程用），只列当前用户的。"""
+    return await runtime.CTX.repo.list_trips(user["user_id"])
 
 
 @router.post("/trips")
-async def create_trip(body: TripIn):
-    trip_id = await runtime.CTX.repo.create_trip(body.title[:40])
+async def create_trip(body: TripIn, user: dict = Depends(current_user)):
+    trip_id = await runtime.CTX.repo.create_trip(body.title[:40], user["user_id"])
     return {"trip_id": trip_id}
 
 
@@ -110,12 +118,10 @@ class TripRename(BaseModel):
 
 
 @router.patch("/trips/{trip_id}")
-async def rename_trip(trip_id: str, body: TripRename):
+async def rename_trip(trip_id: str, body: TripRename,
+                      trip: dict = Depends(owned_trip)):
     """改名；也可直接改起止日期（行程还没有版本时用，有版本应走版本平移接口）。"""
     repo = runtime.CTX.repo
-    trip = await repo.get_trip(trip_id)
-    if not trip:
-        raise HTTPException(404, "行程不存在")
     fields: dict = {"title": body.title.strip()[:40] or "我的行程"}
     if body.start_date:
         d0 = rdates.parse_iso(body.start_date)
@@ -137,7 +143,7 @@ async def rename_trip(trip_id: str, body: TripRename):
 
 
 @router.delete("/trips/{trip_id}")
-async def delete_trip(trip_id: str):
+async def delete_trip(trip_id: str, trip: dict = Depends(owned_trip)):
     await runtime.CTX.repo.delete_trip(trip_id)
     # 对话状态（检查点）在另一套表里，没有外键，这里单独删
     try:
@@ -148,11 +154,8 @@ async def delete_trip(trip_id: str):
 
 
 @router.get("/trips/{trip_id}")
-async def get_trip(trip_id: str):
+async def get_trip(trip_id: str, trip: dict = Depends(owned_trip)):
     repo = runtime.CTX.repo
-    trip = await repo.get_trip(trip_id)
-    if not trip:
-        raise HTTPException(404, "行程不存在")
     versions = await repo.list_versions(trip_id)
     # 版本页签要显示"名字 + 日期"两部分，这里把每版的起止日期算好
     for v in versions:
@@ -184,10 +187,9 @@ async def get_trip(trip_id: str):
 
 
 @router.post("/trips/{trip_id}/versions/{version_id}/activate")
-async def activate_version(trip_id: str, version_id: str):
+async def activate_version(trip_id: str, version_id: str,
+                           trip: dict = Depends(owned_trip)):
     repo = runtime.CTX.repo
-    if not await repo.get_trip(trip_id):
-        raise HTTPException(404, "行程不存在")
     version = await repo.get_version(version_id)
     if not version or version["trip_id"] != trip_id:
         raise HTTPException(404, "版本不存在")
@@ -207,12 +209,11 @@ class VersionDatesIn(BaseModel):
 
 
 @router.patch("/versions/{version_id}/label")
-async def rename_version(version_id: str, body: VersionLabelIn):
+async def rename_version(version_id: str, body: VersionLabelIn,
+                         owned: dict = Depends(owned_trip_of_version)):
     """版本改名：页签上双击名字修改。"""
     repo = runtime.CTX.repo
-    version = await repo.get_version(version_id)
-    if not version:
-        raise HTTPException(404, "版本不存在")
+    version = owned["version"]
     label = body.label.strip()[:40] or version["label"]
     await repo.update_version_label(version_id, label)
     return {"version_id": version_id, "label": label}
@@ -333,13 +334,10 @@ class TodoToggle(BaseModel):
 
 
 @router.get("/trips/{trip_id}/todos")
-async def trip_todos(trip_id: str):
+async def trip_todos(trip_id: str, trip: dict = Depends(owned_trip)):
     """出发前待办清单：从当前版本的体检数据确定性拼装，附已办标记。"""
     from travel_guard.agents.checker import prep_items
     repo = runtime.CTX.repo
-    trip = await repo.get_trip(trip_id)
-    if not trip:
-        raise HTTPException(404, "行程不存在")
     vid = trip.get("current_version_id")
     if not vid:
         return {"items": []}
@@ -354,29 +352,25 @@ async def trip_todos(trip_id: str):
 
 
 @router.post("/trips/{trip_id}/todos/toggle")
-async def toggle_todo(trip_id: str, body: TodoToggle):
-    repo = runtime.CTX.repo
-    if not await repo.get_trip(trip_id):
-        raise HTTPException(404, "行程不存在")
-    await repo.set_todo_done(trip_id, body.key, body.done)
+async def toggle_todo(trip_id: str, body: TodoToggle,
+                      trip: dict = Depends(owned_trip)):
+    await runtime.CTX.repo.set_todo_done(trip_id, body.key, body.done)
     return {"key": body.key, "done": body.done}
 
 
 @router.patch("/versions/{version_id}/dates")
-async def shift_version_dates(version_id: str, body: VersionDatesIn):
+async def shift_version_dates(version_id: str, body: VersionDatesIn,
+                              owned: dict = Depends(owned_trip_of_version)):
     """平移版本日期：侧栏上改出发/返程日期，全部天数整体顺延/提前并对齐天数。"""
     repo = runtime.CTX.repo
-    version = await repo.get_version(version_id)
-    if not version:
-        raise HTTPException(404, "版本不存在")
-    return await _shift_version_dates(repo, version, body.start_date, body.end_date)
+    return await _shift_version_dates(
+        repo, owned["version"], body.start_date, body.end_date)
 
 
 @router.get("/trips/{trip_id}/versions/{version_id}")
-async def get_version(trip_id: str, version_id: str):
+async def get_version(trip_id: str, version_id: str,
+                      trip: dict = Depends(owned_trip)):
     repo = runtime.CTX.repo
-    if not await repo.get_trip(trip_id):
-        raise HTTPException(404, "行程不存在")
     version = await repo.get_version(version_id)
     if not version or version["trip_id"] != trip_id:
         raise HTTPException(404, "版本不存在")
@@ -389,9 +383,7 @@ async def get_version(trip_id: str, version_id: str):
 
 
 @router.get("/trips/{trip_id}/messages")
-async def list_messages(trip_id: str):
-    if not await runtime.CTX.repo.get_trip(trip_id):
-        raise HTTPException(404, "行程不存在")
+async def list_messages(trip_id: str, trip: dict = Depends(owned_trip)):
     return await runtime.CTX.repo.list_messages(trip_id)
 
 
@@ -402,18 +394,17 @@ class ChatIn(BaseModel):
 
 
 @router.post("/trips/{trip_id}/chat")
-async def chat(trip_id: str, body: ChatIn):
+async def chat(trip_id: str, body: ChatIn,
+               trip: dict = Depends(owned_trip), user: dict = Depends(current_user)):
     repo = runtime.CTX.repo
-    trip = await repo.get_trip(trip_id)
-    if not trip:
-        raise HTTPException(404, "行程不存在")
     if not body.text and not body.image_ids:
         raise HTTPException(400, "消息不能为空")
 
     for image_id in body.image_ids:
         img = await repo.get_image(image_id)
-        if img:
-            await repo.update_image_trip(image_id, trip_id)
+        if not img or img.get("user_id") != user["user_id"]:
+            raise HTTPException(400, "附图不存在或不属于当前用户")
+        await repo.update_image_trip(image_id, trip_id)
 
     user_content = body.text or "（发来了截图）"
     if body.image_ids:
@@ -421,7 +412,7 @@ async def chat(trip_id: str, body: ChatIn):
     await repo.add_message(trip_id, "user", user_content)
 
     return StreamingResponse(
-        _chat_stream(trip_id, body.text, body.image_ids),
+        _chat_stream(trip_id, body.text, body.image_ids, user["user_id"]),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -431,8 +422,8 @@ def _sse(event: dict) -> str:
     return f"event: {event.get('event', 'message')}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-async def _extract_profile(ctx, user_text: str) -> None:
-    """从用户消息抽取画像增量并合并入库（跨会话保留）。"""
+async def _extract_profile(ctx, user_text: str, user_id: str) -> None:
+    """从用户消息抽取画像增量并合并入库（跨会话保留，按用户分画像）。"""
     from travel_guard.agents.factory import load_prompt
 
     model = ctx.agents.get("profile_model")
@@ -450,15 +441,15 @@ async def _extract_profile(ctx, user_text: str) -> None:
     delta = json.loads(text.strip())
     if not isinstance(delta, dict) or not delta:
         return
-    current = await ctx.repo.get_profile("local") or {}
+    current = await ctx.repo.get_profile(user_id) or {}
     merged = {**current, **{k: v for k, v in delta.items() if v}}
     for k in ("preferences",):
         if current.get(k) and delta.get(k):
             merged[k] = list(dict.fromkeys([*current[k], *delta[k]]))
-    await ctx.repo.save_profile("local", merged)
+    await ctx.repo.save_profile(user_id, merged)
 
 
-async def _chat_stream(trip_id: str, text: str, image_ids: list[str]):
+async def _chat_stream(trip_id: str, text: str, image_ids: list[str], user_id: str):
     """跑入口 Agent 一轮，把进度和最终回复转成 SSE 事件。
 
     第一版：进度事件实时推，最终回复整段推（设计里的 token 级流式后续再开）。
@@ -475,7 +466,7 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str]):
         itinerary = version and version.get("itinerary")
 
     user_text = text or "（发来了截图）"
-    profile = await runtime.CTX.repo.get_profile("local")
+    profile = await runtime.CTX.repo.get_profile(user_id)
     content: list[dict] = [{"type": "text", "text":
         build_context_message(today, trip, itinerary, profile) + "\n用户消息：\n" + user_text}]
     # 入口只看缩略图（实测完整截图会让它自己分析行程、把星期算错）
@@ -538,7 +529,7 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str]):
             # 画像抽取在回复之后做（应用层钩子，不经过入口 Agent，硬规则 2 不破）
             if user_text:
                 try:
-                    await _extract_profile(ctx, user_text)
+                    await _extract_profile(ctx, user_text, user_id)
                 except Exception:
                     log.warning("画像抽取失败", exc_info=True)
             await queue.put({"event": "done", "trip_id": trip_id})
@@ -578,16 +569,25 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str]):
 
 # ---------------------------------------------------------------- 行前复检
 @router.post("/trips/{trip_id}/recheck")
-async def force_recheck(trip_id: str):
-    """手动触发复检（忽略日期窗口）。平台定时器也可调 GET /api/recheck/due。"""
+async def force_recheck(trip_id: str, trip: dict = Depends(owned_trip)):
+    """手动触发复检（忽略日期窗口）。平台定时器走公开的 /api/recheck/due。"""
     from travel_guard.scheduler.recheck import run_recheck_for_trip
     result = await run_recheck_for_trip(trip_id, force=True)
     return result
 
 
-@router.get("/recheck/due")
-async def recheck_due():
-    """平台定时触发器入口：扫描所有进入复检窗口的行程并逐个复检。"""
+@public.get("/recheck/due")
+async def recheck_due(request: Request):
+    """平台定时触发器入口：扫描所有进入复检窗口的行程并逐个复检。
+
+    不走登录（定时器没有用户），改用 X-Cron-Token 内部令牌校验。
+    """
+    from fastapi import Header
+    from fastapi.responses import JSONResponse
+    token = runtime.CTX.cfg.cron_token
+    got = request.headers.get("x-cron-token") or ""
+    if not token or got != token:
+        return JSONResponse({"detail": "内部令牌不对"}, status_code=403)
     from travel_guard.scheduler.recheck import recheck_due_trips
     return await recheck_due_trips()
 

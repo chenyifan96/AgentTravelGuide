@@ -9,8 +9,10 @@ import logging
 import warnings
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
@@ -28,7 +30,8 @@ from travel_guard.agents.transport import make_transport_handler
 from travel_guard.amap.client import AmapMcp
 from travel_guard.amap.tools import build_tools
 from travel_guard.providers.amap_provider import AmapProvider
-from travel_guard.api.routes import router
+from travel_guard.api.auth_routes import public as auth_public, protected as auth_protected
+from travel_guard.api.routes import public, router
 from travel_guard.config import Settings
 from travel_guard.scheduler.recheck import recheck_due_trips
 from travel_guard.storage.db import Repo
@@ -161,9 +164,27 @@ async def lifespan(app: FastAPI):
                 sched.shutdown(wait=False)
 
 
-app = FastAPI(title="旅行避坑助手", lifespan=lifespan)
-app.include_router(router)
+async def same_origin_writes(request: Request, call_next):
+    """写操作校验请求来源：跨站的带 Cookie 请求（CSRF）直接 403。
+
+    只拦带了 Origin 头的请求——同源 fetch/表单也会带 Origin（POST 起带），
+    而老浏览器或某些工具不带就不拦，登录 Cookie 本身有 SameSite=Lax 兜底。
+    独立成函数是为了测试里也能挂到小应用上。
+    """
+    if request.method in ("POST", "PATCH", "PUT", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin and urlparse(origin).netloc != request.headers.get("host"):
+            return JSONResponse({"detail": "请求来源不被允许"}, status_code=403)
+    return await call_next(request)
+
+
+app = FastAPI(title="旅行规划师", lifespan=lifespan)
+app.include_router(auth_public)      # /api/health、/api/auth/register、/api/auth/login
+app.include_router(auth_protected)   # /api/auth/logout、/api/auth/me、/api/auth/password、/api/account
+app.include_router(public)           # /api/recheck/due（内部令牌校验）
+app.include_router(router)           # 其余全部，默认需要登录
 app.mount("/static", StaticFiles(directory=Path(__file__).resolve().parent / "ui"), name="static")
+app.middleware("http")(same_origin_writes)
 
 
 @app.middleware("http")

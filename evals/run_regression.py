@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import json
 import re
+import os
 import sys
 from pathlib import Path
 
@@ -31,6 +32,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from evals.render_samples import resolve, render_chat, render_note  # noqa: E402
 
 BASE = "http://127.0.0.1:8300"
+
+# 回归账号：走环境变量，默认给本机回归用的固定账号
+EVAL_EMAIL = os.environ.get("EVAL_EMAIL", "eval@local.test")
+EVAL_PASSWORD = os.environ.get("EVAL_PASSWORD", "eval-pass-1234")
+
+
+async def login(client: httpx.AsyncClient) -> None:
+    """每个用例开始前登录一次；账号不存在就顺手注册。Cookie 留在 client 里。"""
+    body = {"email": EVAL_EMAIL, "password": EVAL_PASSWORD}
+    r = await client.post(f"{BASE}/api/auth/login", json=body)
+    if r.status_code in (401, 404):
+        r = await client.post(f"{BASE}/api/auth/register", json=body)
+    r.raise_for_status()
 
 
 async def chat_stream(client: httpx.AsyncClient, trip_id: str, text: str, image_ids: list[str]):
@@ -368,6 +382,7 @@ async def main():
         cases = [c for c in cases if c["id"] in args.cases]
 
     async with httpx.AsyncClient() as client:
+        await login(client)
         results = {}
         for case in cases:
             ok = None
