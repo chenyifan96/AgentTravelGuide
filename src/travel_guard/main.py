@@ -56,10 +56,6 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("MAP_PROVIDER=baidu 但未配置 BAIDU_MAP_SERVER_AK / BAIDU_MAP_SERVER_SK")
 
     async with AmapMcp(cfg.amap_mcp_url, max_concurrency=3) as amap:
-        # 表结构迁移：启动时自动补齐（幂等；advisory lock 防两个实例同时迁）
-        ran = await migrate(cfg.database_url)
-        if ran:
-            log.info("[migrate] 本次执行：%s", "、".join(ran))
         amap_provider = AmapProvider(amap)          # 天气/导出兜底（两种模式都可用）
         if cfg.map_provider == "baidu":
             from travel_guard.providers.baidu import BaiduProvider
