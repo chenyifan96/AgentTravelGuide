@@ -59,7 +59,15 @@ class Repo:
     async def __aenter__(self) -> "Repo":
         self._pool = AsyncConnectionPool(self._dsn, min_size=0, max_size=5,
                                          open=False, timeout=10,
-                                         kwargs={"autocommit": True})
+                                         # 云库会掐断闲置会话（serverless 冻结也会断 TCP）：
+                                         # TCP 保活 + 取连接时活性检查（死连接丢弃换新）+
+                                         # 闲置 30 秒回收、寿命上限 10 分钟
+                                         check=lambda conn: conn.execute("SELECT 1"),
+                                         max_idle=30, max_lifetime=600,
+                                         kwargs={"autocommit": True,
+                                                 "keepalives": 1, "keepalives_idle": 30,
+                                                 "keepalives_interval": 10,
+                                                 "keepalives_count": 3})
         await self._pool.open(wait=True)
         return self
 
