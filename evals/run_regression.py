@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """回归运行器：读取 evals/samples 下的样例，对运行中的服务做真实对话回归。
 
-用法（需要服务已在 127.0.0.1:8300 运行，且各 Key 已配置）：
+用法（需要服务已在 127.0.0.1:8002 运行，且各 Key 已配置）：
     .venv/bin/python evals/run_regression.py --cases case-01 case-02
     .venv/bin/python evals/run_regression.py --list
 
@@ -31,7 +31,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from evals.render_samples import resolve, render_chat, render_note  # noqa: E402
 
-BASE = "http://127.0.0.1:8300"
+BASE = os.environ.get("EVAL_BASE", "http://127.0.0.1:8002")
 
 # 回归账号：走环境变量，默认给本机回归用的固定账号。
 # 邮箱只是登录标识，不发信。域名不能用 .test/.local 这类保留域名：注册接口会按格式校验拒掉（422）

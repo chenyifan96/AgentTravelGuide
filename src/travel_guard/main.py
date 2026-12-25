@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from travel_guard.storage.migrate import migrate
+from travel_guard.storage.migrate import already_provisioned, migrate
 
 from travel_guard import runtime
 from travel_guard.agents.checker import make_checker_handler
@@ -71,8 +71,19 @@ async def lifespan(app: FastAPI):
             log.info("地图提供方：高德（托管 MCP）")
 
         async with Repo(cfg.database_url, cfg.database_pool_max) as repo:
+            # 预检（零 DDL，只读）：库已被管理员预建且版本登记齐全时，跳过迁移和
+            # 检查点建表——供“应用账号无 DDL 权限”的托管库部署形态使用（设计方案 8 节）。
+            # 未预建（本地开发、首次部署到自由库）则照常自动迁移。
+            provisioned = await already_provisioned(cfg.database_url)
+            if provisioned:
+                log.info("[migrate] 表已预建且版本登记齐全：跳过迁移和检查点建表")
+            else:
+                ran = await migrate(cfg.database_url)
+                if ran:
+                    log.info("[migrate] 本次执行：%s", "、".join(ran))
             async with AsyncPostgresSaver.from_conn_string(cfg.database_url) as checkpointer:
-                await checkpointer.setup()           # 首次建检查点表，之后是空操作
+                if not provisioned:
+                    await checkpointer.setup()       # 首次建检查点表，之后是空操作
                 runtime.CTX.cfg = cfg
                 runtime.CTX.amap = amap
                 runtime.CTX.repo = repo

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # start.sh — 启动服务
-#   本地：目录可写，沿用现在的行为（.venv，127.0.0.1:8300）
+#   本地：目录可写，沿用现在的行为（.venv，127.0.0.1:8002）
 #   火山 veFaaS：代码目录只读，依赖已由 build.sh 装好，监听平台注入的端口（0.0.0.0）
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -16,7 +16,7 @@ if can_write; then
     uv pip install --python "$PY" -q -e ".[dev]"
   fi
   HOST="${HOST:-127.0.0.1}"
-  PORT="${PORT:-8300}"
+  PORT="${PORT:-8002}"
 else
   # ---------- 火山 veFaaS ----------
   export PYTHONDONTWRITEBYTECODE=1

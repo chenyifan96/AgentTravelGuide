@@ -10,7 +10,7 @@
 | 运行时 | Native Python 3.12 |
 | 构建命令 | `bash build.sh` |
 | 启动命令 | `./start.sh`（**脚本要有可执行权限**，否则报 permission denied） |
-| 监听端口 | 8000（start.sh 会优先用平台注入的 `_FAAS_RUNTIME_PORT`） |
+| 监听端口 | 8002（start.sh 会优先用平台注入的 `_FAAS_RUNTIME_PORT`；serverless 下以平台为准） |
 | 执行超时 | 900 秒（一轮规划 + 体检可能要几分钟） |
 | 单实例多并发 | 开启，设 10 |
 | 实例数上限 | 1（多实例下会话记忆和行程互斥锁是进程内的，见设计方案 4.2、10 节） |
