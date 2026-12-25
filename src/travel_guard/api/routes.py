@@ -457,7 +457,7 @@ async def _chat_stream(trip_id: str, text: str, image_ids: list[str], user_id: s
     ctx = runtime.CTX
     entry = ctx.agents["entry"]
     queue: asyncio.Queue = asyncio.Queue()
-    today = dt.date.today()
+    today = rdates.today()
 
     trip = await ctx.repo.get_trip(trip_id)
     itinerary = None

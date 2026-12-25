@@ -35,7 +35,7 @@ async def make_transport_handler(amap_tools, model):
             writer({"event": "agent_progress", "agent": "transport",
                     "message": "预取路段耗时并检查节奏"})
             return await _audit(version, writer, repo, amap_tools)
-        return await _qa(task, today=dt.date.today(), model=model, amap_tools=amap_tools)
+        return await _qa(task, today=rdates.today(), model=model, amap_tools=amap_tools)
 
     # 供 planner 排草稿后直接调用（代码保证"排完就查"，不依赖入口派发）
     handle.audit_transport = _audit

@@ -29,7 +29,7 @@ async def make_explorer_handler(amap_tools, model, web_search_tool):
     )
 
     async def handle(task: str, state: dict, writer) -> tuple[str, dict]:
-        today = dt.date.today()
+        today = rdates.today()
         profile = state.get("_profile") or {}
         writer({"event": "agent_progress", "agent": "explorer", "message": "联网找攻略并对齐高德地点"})
         text = (

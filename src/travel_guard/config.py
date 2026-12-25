@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     # ---- 账号与安全 ----
     cron_token: str = ""       # 定时复检接口 /api/recheck/due 的内部令牌；为空则该接口一律 403
     allow_debug_context: bool = False   # /api/debug/* 调试接口的开关（记忆回归样例用；生产不开）
+    # 会话 Cookie 的 Secure 标志：auto（默认，按请求是否 HTTPS 自动判断）/ true / false。
+    # 部署在 HTTPS 域名后面但平台不透传 X-Forwarded-Proto 时，显式设 true。
+    cookie_secure: str = "auto"
 
     # ---- 数据库 ----
     database_url: str = "postgresql:///travel_guard"   # 云上形如 postgresql://用户:密码@主机:5432/库名

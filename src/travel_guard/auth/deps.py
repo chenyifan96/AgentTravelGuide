@@ -34,9 +34,16 @@ def new_token() -> str:
 
 def set_session_cookie(response: Response, token: str,
                        request: Request | None = None) -> None:
-    """写会话 Cookie。HTTPS（含反代头）下加 Secure；本地 http 不加。"""
+    """写会话 Cookie。Secure 三种模式：配置强制 true/false；默认 auto——按请求是否
+    HTTPS（含反代的 X-Forwarded-Proto）自动判断，本地 http 不加。"""
     secure = False
-    if request is not None:
+    cfg = getattr(runtime.CTX, "cfg", None)
+    forced = getattr(cfg, "cookie_secure", "auto") if cfg else "auto"
+    if str(forced).lower() == "true":
+        secure = True
+    elif str(forced).lower() == "false":
+        secure = False
+    elif request is not None:
         proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
         secure = proto == "https" or request.url.scheme == "https"
     response.set_cookie(

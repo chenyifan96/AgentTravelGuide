@@ -69,7 +69,7 @@ async def make_parser_handler(amap_tools, model):
 
     async def handle(task: str, state: dict, writer) -> tuple[str, dict]:
         repo = runtime.CTX.repo
-        today = dt.date.today()
+        today = rdates.today()
 
         trip_id = state.get("trip_id")
         if not trip_id:

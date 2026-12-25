@@ -384,7 +384,7 @@ async def _draft(candidates: dict, task: str, state: dict, repo, draft_worker, a
     if not trip_id:
         return "还没有行程。先新建一个行程再排。", {}
     writer({"event": "agent_progress", "agent": "planner", "message": "按候选清单排草稿"})
-    today = dt.date.today()
+    today = rdates.today()
     profile = state.get("_profile") or {}
     context = (
         "<候选清单（已对齐高德编号）>\n"

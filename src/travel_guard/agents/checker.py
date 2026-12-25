@@ -164,7 +164,7 @@ async def make_checker_handler(amap_tools, model, cheap_model, web_search_tool):
             writer({"event": "agent_progress", "agent": "checker",
                     "message": f"对 {stops_total} 个地点做核查"})
             return await audit.run(version, writer)
-        return await _qa(task, today=dt.date.today(), qa_worker=qa_worker)
+        return await _qa(task, today=rdates.today(), qa_worker=qa_worker)
 
     # 供 planner 排草稿后直接调用（代码保证"排完就查"，不靠入口记得派）
     handle.audit_run = audit.run

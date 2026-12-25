@@ -12,6 +12,8 @@ APScheduler（本机）或平台定时触发器（serverless）调用。
 from __future__ import annotations
 
 import datetime as dt
+
+from travel_guard.rules import dates as rdates
 import json
 import logging
 
@@ -61,7 +63,7 @@ async def run_recheck_for_trip(trip_id: str, *, force: bool = False) -> dict:
     if not start:
         return {"skipped": "行程没有出发日期"}
     start_d = dt.date.fromisoformat(start)
-    days_left = (start_d - dt.date.today()).days
+    days_left = (start_d - rdates.today()).days
     if days_left > RECHECK_WINDOW_DAYS and not force:
         return {"skipped": f"距出发还有 {days_left} 天，未到复检窗口（出发前 {RECHECK_WINDOW_DAYS} 天）"}
 
@@ -110,7 +112,7 @@ async def run_recheck_for_trip(trip_id: str, *, force: bool = False) -> dict:
     lines.append("\n预约和门票状态请以官方渠道为准；需要我改行程随时说。")
 
     summary = "\n".join(lines)[:1500]
-    await repo.add_message(trip_id, "assistant", f"[行前复检 {dt.date.today().isoformat()}]\n{summary}")
+    await repo.add_message(trip_id, "assistant", f"[行前复检 {rdates.today().isoformat()}]\n{summary}")
     await repo.save_recheck(trip_id, "pretrip", summary[:300])
     return {"changes": len(lines) > 2, "summary": summary}
 
@@ -125,10 +127,10 @@ async def recheck_due_trips() -> list[dict]:
         start = t.get("start_date")
         if not start:
             continue
-        days_left = (dt.date.fromisoformat(start) - dt.date.today()).days
+        days_left = (dt.date.fromisoformat(start) - rdates.today()).days
         if 0 <= days_left <= RECHECK_WINDOW_DAYS:
             # 同一天已复检过就跳过（rechecks 表去重）
-            if await repo.last_recheck_date(t["id"]) == dt.date.today().isoformat():
+            if await repo.last_recheck_date(t["id"]) == rdates.today().isoformat():
                 results.append({"trip": t["id"], "skipped": "今天已复检"})
                 continue
             out = await run_recheck_for_trip(t["id"])
